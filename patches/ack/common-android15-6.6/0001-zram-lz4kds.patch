@@ -337,10 +337,10 @@ index 0000000..a6eb9e2
 +#endif /* _LZ4KD_H */
 diff --git a/drivers/block/zram/sddc/lz4kd/lz4kd_decode.c b/drivers/block/zram/sddc/lz4kd/lz4kd_decode.c
 new file mode 100644
-index 0000000..f80e10d
+index 0000000..0b5696e
 --- /dev/null
 +++ b/drivers/block/zram/sddc/lz4kd/lz4kd_decode.c
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,264 @@
 +// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
 +/*
 + * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
@@ -429,29 +429,48 @@ index 0000000..f80e10d
 +	return true;
 +}
 +
-+static void out_repeat(
-+	uint_fast32_t size,
++static void out_repeat_overlap(
 +	uint_fast32_t offset,
 +	uint8_t *out_at,
-+	const uint8_t *out_from)
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end)
 +{
-+	size_t filled;
++	enum {
++		COPY_MIN = R_COPY_MIN >> 1,
++		OFFSET_LIMIT = COPY_MIN >> 1
++	};
++	m_copy(out_at, out_from, COPY_MIN);
++/* (1 < offset < R_COPY_MIN/2) && out_copy_end + R_COPY_SAFE_2X  <= out_end */
++	out_at += offset;
++	if (offset <= OFFSET_LIMIT)
++		offset <<= 1;
++	do {
++		m_copy(out_at, out_from, COPY_MIN);
++		out_at += offset;
++		if (offset <= OFFSET_LIMIT)
++			offset <<= 1;
++	} while (out_at - out_from < R_COPY_MIN);
++	while_lt_copy_2x_as_x2(out_at, out_from, out_copy_end, R_COPY_MIN);
++}
 +
-+	if (offset == 1) {
-+		m_set(out_at, *out_from, size);
-+		return;
-+	}
-+
-+	/* Seed one period, then extend it using only initialized bytes.
-+	 * Each copy ends before its destination starts, even for small offsets.
-+	 */
-+	filled = min_u64(size, offset);
-+	m_copy(out_at, out_from, filled);
-+	while (filled < size) {
-+		size_t chunk = min_u64(filled, size - filled);
-+
-+		m_copy(out_at + filled, out_at, chunk);
-+		filled += chunk;
++static void out_repeat_slow(
++	uint_fast32_t r_bytes_max,
++	uint_fast32_t offset,
++	uint8_t *out_at,
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end,
++	const uint8_t *const out_safe_end)
++{
++	if (offset > 1 && out_copy_end <= out_safe_end) {
++		out_repeat_overlap(offset, out_at, out_from, out_copy_end);
++	} else {
++		if (offset == 1) {
++			m_set(out_at, *out_from, r_bytes_max);
++		} else {
++			do
++				*out_at++ = *out_from++;
++			while (out_at < out_copy_end);
++		}
 +	}
 +}
 +
@@ -503,8 +522,14 @@ index 0000000..f80e10d
 +			   out_copy_end <= out_safe_end)) {
 +			copy_2x_as_x2_while_lt(out_at, out_from, out_copy_end,
 +					       R_COPY_MIN);
++		} else if (likely(offset >= (R_COPY_MIN >> 1) &&
++				  out_copy_end <= out_safe_end)) {
++			m_copy(out_at, out_from, R_COPY_MIN);
++			out_at += offset;
++			while_lt_copy_x(out_at, out_from, out_copy_end, R_COPY_MIN);
 +		} else {
-+			out_repeat(r_bytes_max, offset, out_at, out_from);
++			out_repeat_slow(r_bytes_max, offset, out_at, out_from,
++				out_copy_end, out_safe_end);
 +		}
 +		out_at = out_copy_end;
 +	}
@@ -1023,10 +1048,10 @@ index 0000000..2879940
 +}
 diff --git a/drivers/block/zram/sddc/lz4kd/lz4kd_encode_delta.c b/drivers/block/zram/sddc/lz4kd/lz4kd_encode_delta.c
 new file mode 100644
-index 0000000..febff71
+index 0000000..6cdc1c2
 --- /dev/null
 +++ b/drivers/block/zram/sddc/lz4kd/lz4kd_encode_delta.c
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,237 @@
 +// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
 +/*
 + * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
@@ -1129,7 +1154,11 @@ index 0000000..febff71
 +enum {
 +	STEP_LOG2 = 5, /* increase for better CR */
 +	Q_MAX = 4, /* 2 for "dump" benchmark: increase for better CR */
-+	MATCH_MAX = 160
++	MATCH_MAX = 160,
++	/* Hard ceiling on hash-chain walks per coded position.  The unextended
++	 * chain used to be walked without bound on repetitive input, so one page
++	 * could pin the observer worker far longer than its budget. */
++	DELTA_PROBE_MAX = 16
 +};
 +
 +static int encode_any2(
@@ -1149,6 +1178,7 @@ index 0000000..febff71
 +	const uint8_t *r = in;
 +	const uint8_t *nr0 = in;
 +	uint_fast32_t r_bytes_max = 0;
++	uint_fast32_t probe = 0;
 +	uint16_t *const past_offset = ht + (1 << HT_LOG2);
 +	update_hash_table(ht, in1, in1 + (in - in1));
 +	while (true) {
@@ -1158,12 +1188,19 @@ index 0000000..febff71
 +		const uint8_t *r_end = NULL;
 +		const uint8_t *s = r;
 +		uint_fast32_t step = 1 << STEP_LOG2;
++		probe = 0;
 +		while (true) {
 +			uint64_t sv = read8_at(s);
 +			uint_fast32_t h = hashv(sv, HT_LOG2);
 +			off0 = past_offset[s - in0] = ht[h];
 +			ht[h] = (uint16_t)(s - in0);
-+			for (; off0 && !equal4pv((q = in0 + off0), sv); off0 = past_offset[off0]);
++			for (; off0 && !equal4pv((q = in0 + off0), sv);
++			     off0 = past_offset[off0]) {
++				if (++probe >= DELTA_PROBE_MAX) {
++					off0 = 0;
++					break;
++				}
++			}
 +			if (off0 != 0)
 +				break; /* repeat found */
 +			if (unlikely((s += (++step >> STEP_LOG2)) > in_end_safe))
@@ -1176,9 +1213,11 @@ index 0000000..febff71
 +		if (s + r_bytes_max >= in_end) /* see the bottom of while() below */
 +			goto REPEAT_DONE; /* match_max(q, s, r_bytes_max + 1) below */
 +		step = Q_MAX - 1;
-+		while ((off0 = past_offset[off0]) && (q >= in || step > 0)) {
++		while ((off0 = past_offset[off0]) && (q >= in || step > 0) &&
++		       probe < DELTA_PROBE_MAX) {
 +			const uint8_t *r_start = NULL;
 +			--step;
++			++probe;
 +			if (!match_max((q = in0 + off0), s, r_bytes_max + 1))
 +				continue;
 +			r_end = crystal_lz4kd_repeat_end(q, s, in_end_safe,
@@ -1634,9 +1673,10 @@ index 0000000..4c47269
 +#endif /* _LZ4KD_PRIVATE_H */
 diff --git a/drivers/block/zram/sddc/zram_sddc.c b/drivers/block/zram/sddc/zram_sddc.c
 new file mode 100644
-index 0000000..c294788
+index 0000000..0291b13
 --- /dev/null
-@@ -0,0 +1,3329 @@
++++ b/drivers/block/zram/sddc/zram_sddc.c
+@@ -0,0 +1,3349 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <linux/atomic.h>
@@ -1750,6 +1790,9 @@ index 0000000..c294788
 +	atomic64_t observed;
 +	atomic64_t stale;
 +	atomic64_t indexed;
++	atomic64_t index_inserted;
++	atomic64_t index_replace;
++	atomic64_t index_busy_skip;
 +	atomic64_t refs;
 +	atomic64_t ref_bytes;
 +	atomic64_t aliases;
@@ -2532,7 +2575,7 @@ index 0000000..c294788
 +	return incumbent_ref <= 2;
 +}
 +
-+static void zram_sddc_index_insert(struct zram_sddc *sddc,
++static bool zram_sddc_index_insert(struct zram_sddc *sddc,
 +		struct zram_sddc_bucket *index, u32 hash, u32 slot_index)
 +{
 +	struct zram_sddc_bucket *bucket;
@@ -2541,15 +2584,19 @@ index 0000000..c294788
 +	u32 replacement_size = 0;
 +	u32 slot;
 +	unsigned int i;
++	unsigned int n;
 +
 +	bucket = &index[hash & (ZRAM_SDDC_HASH_BUCKETS - 1)];
 +	slot = zram_sddc_index_cell(slot_index);
-+	for (i = 0; i < ZRAM_SDDC_BUCKET_WAYS; i++) {
++	/* Scan from the rotating cursor so equal-quality ways age out in order
++	 * instead of always losing way 0.  next is advanced on every pass below. */
++	for (n = 0; n < ZRAM_SDDC_BUCKET_WAYS; n++) {
 +		u32 ref_count;
 +		u32 size;
 +
++		i = (bucket->next + n) % ZRAM_SDDC_BUCKET_WAYS;
 +		if (bucket->cells[i] == slot)
-+			return;
++			return true;
 +		if (!bucket->cells[i]) {
 +			replacement = i;
 +			replacement_ref = 0;
@@ -2568,10 +2615,15 @@ index 0000000..c294788
 +	}
 +	/* A busy or otherwise unresolvable cell is protected.  If every way is
 +	 * protected, defer this insertion rather than evicting one blindly. */
-+	if (replacement == U32_MAX || replacement_ref == U32_MAX)
-+		return;
++	if (replacement == U32_MAX || replacement_ref == U32_MAX) {
++		atomic64_inc(&sddc->stats.index_busy_skip);
++		return false;
++	}
++	atomic64_inc(bucket->cells[replacement] ?
++			&sddc->stats.index_replace : &sddc->stats.index_inserted);
 +	bucket->cells[replacement] = slot;
 +	bucket->next = (bucket->next + 1) % ZRAM_SDDC_BUCKET_WAYS;
++	return true;
 +}
 +
 +static unsigned int zram_sddc_index_candidates(
@@ -3093,16 +3145,6 @@ index 0000000..c294788
 +	if ((source.key.size == PAGE_SIZE) != (target->size == PAGE_SIZE))
 +		goto out;
 +
-+	target_state = zram_sddc_state_prepare(sddc, target->index);
-+	if (!target_state)
-+		goto allocation_failed;
-+	if (source.ordinary) {
-+		source_state = zram_sddc_state_prepare(sddc,
-+				source.key.index);
-+		if (!source_state)
-+			goto allocation_failed;
-+	}
-+
 +	out_limit = target->size - sizeof(header) -
 +		ZRAM_SDDC_DELTA_GAIN_MIN;
 +	zstrm = zcomp_stream_get(sddc->zram->comps[target->prio]);
@@ -3137,6 +3179,19 @@ index 0000000..c294788
 +		atomic64_inc(&sddc->stats.limit_rejects);
 +		atomic64_inc(&sddc->stats.conversion_failures);
 +		goto free_handle;
++	}
++
++	/* Reserve only after the codec produced a wire that beats the current
++	 * object and a handle was obtained.  Both slots are still revalidated
++	 * inside the commit critical sections, so moving the reservation later
++	 * does not weaken the transaction. */
++	target_state = zram_sddc_state_prepare(sddc, target->index);
++	if (!target_state)
++		goto allocation_failed;
++	if (source.ordinary) {
++		source_state = zram_sddc_state_prepare(sddc, source.key.index);
++		if (!source_state)
++			goto allocation_failed;
 +	}
 +
 +	ref = zram_sddc_promote_source(sddc, &source, &source_state);
@@ -3328,6 +3383,7 @@ index 0000000..c294788
 +	void *src;
 +	bool converted;
 +	bool still_matches;
++	bool inserted = false;
 +
 +	down_read(&zram->init_lock);
 +	if (zram->sddc != sddc || !zram->table ||
@@ -3369,20 +3425,21 @@ index 0000000..c294788
 +			goto observed;
 +		}
 +		spin_lock(&sddc->index_lock);
-+		zram_sddc_index_insert(sddc, sddc->exact_index, exact_hash,
-+				key.index);
++		inserted = zram_sddc_index_insert(sddc, sddc->exact_index,
++				exact_hash, key.index);
 +		if (zram_sddc_sample_eligible(key.size)) {
-+			zram_sddc_index_insert(sddc, sddc->sample_index, head_hash,
-+					key.index);
-+			zram_sddc_index_insert(sddc, sddc->sample_index, tail_hash,
-+					key.index);
++			inserted |= zram_sddc_index_insert(sddc,
++					sddc->sample_index, head_hash, key.index);
++			inserted |= zram_sddc_index_insert(sddc,
++					sddc->sample_index, tail_hash, key.index);
 +		}
 +		spin_unlock(&sddc->index_lock);
 +		/* Keep validation and publication in one slot critical section.  A
 +		 * rewrite cannot invalidate the identity between the final check and
 +		 * insertion of its candidate cell. */
 +		zram_sddc_slot_unlock(zram, index);
-+		atomic64_inc(&sddc->stats.indexed);
++		if (inserted)
++			atomic64_inc(&sddc->stats.indexed);
 +	}
 +
 +observed:
@@ -4142,6 +4199,9 @@ index 0000000..c294788
 +	stats->observed = atomic64_read(&sddc->stats.observed);
 +	stats->stale = atomic64_read(&sddc->stats.stale);
 +	stats->indexed = atomic64_read(&sddc->stats.indexed);
++	stats->index_inserted = atomic64_read(&sddc->stats.index_inserted);
++	stats->index_replace = atomic64_read(&sddc->stats.index_replace);
++	stats->index_busy_skip = atomic64_read(&sddc->stats.index_busy_skip);
 +	stats->refs = atomic64_read(&sddc->stats.refs);
 +	stats->ref_bytes = atomic64_read(&sddc->stats.ref_bytes);
 +	stats->aliases = atomic64_read(&sddc->stats.aliases);
@@ -4968,10 +5028,10 @@ index 0000000..c294788
 +#endif /* CONFIG_ZRAM_SDDC_KUNIT_TEST */
 diff --git a/drivers/block/zram/sddc/zram_sddc.h b/drivers/block/zram/sddc/zram_sddc.h
 new file mode 100644
-index 0000000..8aed2db
+index 0000000..437440c
 --- /dev/null
 +++ b/drivers/block/zram/sddc/zram_sddc.h
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,176 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef _ZRAM_SDDC_H_
 +#define _ZRAM_SDDC_H_
@@ -5021,6 +5081,9 @@ index 0000000..8aed2db
 +	u64 observed;
 +	u64 stale;
 +	u64 indexed;
++	u64 index_inserted;
++	u64 index_replace;
++	u64 index_busy_skip;
 +	u64 refs;
 +	u64 ref_bytes;
 +	u64 aliases;
@@ -6037,7 +6100,7 @@ index cdefdef..06813fe 100644
  bool zcomp_set_max_streams(struct zcomp *comp, int num_strm);
  #endif /* _ZCOMP_H_ */
 diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
-index 9f8bf07..91f8b34 100644
+index 9f8bf07..abafddf 100644
 --- a/drivers/block/zram/zram_drv.c
 +++ b/drivers/block/zram/zram_drv.c
 @@ -139,7 +139,8 @@ static inline bool zram_allocated(struct zram *zram, u32 index)
@@ -6060,7 +6123,7 @@ index 9f8bf07..91f8b34 100644
  			goto next;
  
  		if (mode & IDLE_WRITEBACK &&
-@@ -1232,6 +1234,36 @@ static DEVICE_ATTR_RO(mm_stat);
+@@ -1232,6 +1234,42 @@ static DEVICE_ATTR_RO(mm_stat);
  static DEVICE_ATTR_RO(bd_stat);
  #endif
  static DEVICE_ATTR_RO(debug_stat);
@@ -6077,6 +6140,10 @@ index 9f8bf07..91f8b34 100644
 +		"pending: %u\n"
 +		"queued: %llu\n"
 +		"observed: %llu\n"
++		"indexed: %llu\n"
++		"index_inserted: %llu\n"
++		"index_replace: %llu\n"
++		"index_busy_skip: %llu\n"
 +		"refs: %llu\n"
 +		"aliases: %llu\n"
 +		"deltas: %llu\n"
@@ -6087,6 +6154,8 @@ index 9f8bf07..91f8b34 100644
 +		"decode_failures: %llu\n"
 +		"flatten_failures: %llu\n",
 +		stats.enabled, stats.pending, stats.queued, stats.observed,
++		stats.indexed, stats.index_inserted, stats.index_replace,
++		stats.index_busy_skip,
 +		stats.refs,
 +		stats.aliases, stats.deltas, stats.alias_hits,
 +		stats.delta_hits, stats.saved_bytes, stats.saved_bytes_total,
@@ -6097,7 +6166,7 @@ index 9f8bf07..91f8b34 100644
  
  static void zram_meta_free(struct zram *zram, u64 disksize)
  {
-@@ -1241,9 +1273,13 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
+@@ -1241,9 +1279,13 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
  	if (!zram->table)
  		return;
  
@@ -6113,7 +6182,7 @@ index 9f8bf07..91f8b34 100644
  
  	zs_destroy_pool(zram->mem_pool);
  	vfree(zram->table);
-@@ -1279,6 +1315,7 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
+@@ -1279,6 +1321,7 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
  static void zram_free_page(struct zram *zram, size_t index)
  {
  	unsigned long handle;
@@ -6121,7 +6190,7 @@ index 9f8bf07..91f8b34 100644
  
  #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
  	zram->table[index].ac_time = 0;
-@@ -1296,6 +1333,9 @@ static void zram_free_page(struct zram *zram, size_t index)
+@@ -1296,6 +1339,9 @@ static void zram_free_page(struct zram *zram, size_t index)
  
  	zram_set_priority(zram, index, 0);
  
@@ -6131,7 +6200,7 @@ index 9f8bf07..91f8b34 100644
  	if (zram_test_flag(zram, index, ZRAM_WB)) {
  		zram_clear_flag(zram, index, ZRAM_WB);
  		free_block_bdev(zram, zram_get_element(zram, index));
-@@ -1313,8 +1353,10 @@ static void zram_free_page(struct zram *zram, size_t index)
+@@ -1313,8 +1359,10 @@ static void zram_free_page(struct zram *zram, size_t index)
  	}
  
  	handle = zram_get_handle(zram, index);
@@ -6143,7 +6212,7 @@ index 9f8bf07..91f8b34 100644
  
  	zs_free(zram->mem_pool, handle);
  
-@@ -1382,11 +1424,21 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
+@@ -1382,11 +1430,21 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
  {
  	int ret;
  
@@ -6168,7 +6237,7 @@ index 9f8bf07..91f8b34 100644
  	} else {
  		/*
  		 * The slot should be unlocked before reading from the backing
-@@ -1442,6 +1494,7 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
+@@ -1442,6 +1500,7 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
  	struct zcomp_strm *zstrm;
  	unsigned long element = 0;
  	enum zram_pageflags flags = 0;
@@ -6176,7 +6245,7 @@ index 9f8bf07..91f8b34 100644
  
  	mem = kmap_atomic(page);
  	if (page_same_filled(mem, &element)) {
-@@ -1551,10 +1604,11 @@ out:
+@@ -1551,10 +1610,11 @@ out:
  		zram_set_handle(zram, index, handle);
  		zram_set_obj_size(zram, index, comp_len);
  	}
@@ -6191,7 +6260,7 @@ index 9f8bf07..91f8b34 100644
  	return ret;
  }
  
-@@ -1839,7 +1893,8 @@ static ssize_t recompress_store(struct device *dev,
+@@ -1839,7 +1899,8 @@ static ssize_t recompress_store(struct device *dev,
  		if (zram_test_flag(zram, index, ZRAM_WB) ||
  		    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
  		    zram_test_flag(zram, index, ZRAM_SAME) ||
@@ -6201,7 +6270,7 @@ index 9f8bf07..91f8b34 100644
  			goto next;
  
  		err = zram_recompress(zram, index, page, threshold,
-@@ -2026,6 +2081,8 @@ static void zram_destroy_comps(struct zram *zram)
+@@ -2026,6 +2087,8 @@ static void zram_destroy_comps(struct zram *zram)
  
  static void zram_reset_device(struct zram *zram)
  {
@@ -6210,7 +6279,7 @@ index 9f8bf07..91f8b34 100644
  	down_write(&zram->init_lock);
  
  	zram->limit_pages = 0;
-@@ -2042,6 +2099,7 @@ static void zram_reset_device(struct zram *zram)
+@@ -2042,6 +2105,7 @@ static void zram_reset_device(struct zram *zram)
  
  	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
  	up_write(&zram->init_lock);
@@ -6218,7 +6287,7 @@ index 9f8bf07..91f8b34 100644
  }
  
  static ssize_t disksize_store(struct device *dev,
-@@ -2057,6 +2115,7 @@ static ssize_t disksize_store(struct device *dev,
+@@ -2057,6 +2121,7 @@ static ssize_t disksize_store(struct device *dev,
  	if (!disksize)
  		return -EINVAL;
  
@@ -6226,7 +6295,7 @@ index 9f8bf07..91f8b34 100644
  	down_write(&zram->init_lock);
  	if (init_done(zram)) {
  		pr_info("Cannot change disksize for initialized device\n");
-@@ -2085,9 +2144,15 @@ static ssize_t disksize_store(struct device *dev,
+@@ -2085,9 +2150,15 @@ static ssize_t disksize_store(struct device *dev,
  		zram->comps[prio] = comp;
  		zram->num_active_comps++;
  	}
@@ -6242,7 +6311,7 @@ index 9f8bf07..91f8b34 100644
  
  	return len;
  
-@@ -2096,6 +2161,7 @@ out_free_comps:
+@@ -2096,6 +2167,7 @@ out_free_comps:
  	zram_meta_free(zram, disksize);
  out_unlock:
  	up_write(&zram->init_lock);
@@ -6250,7 +6319,7 @@ index 9f8bf07..91f8b34 100644
  	return err;
  }
  
-@@ -2200,6 +2266,9 @@ static struct attribute *zram_disk_attrs[] = {
+@@ -2200,6 +2272,9 @@ static struct attribute *zram_disk_attrs[] = {
  	&dev_attr_bd_stat.attr,
  #endif
  	&dev_attr_debug_stat.attr,
@@ -6260,7 +6329,7 @@ index 9f8bf07..91f8b34 100644
  #ifdef CONFIG_ZRAM_MULTI_COMP
  	&dev_attr_recomp_algorithm.attr,
  	&dev_attr_recompress.attr,
-@@ -2228,6 +2297,8 @@ static int zram_add(void)
+@@ -2228,6 +2303,8 @@ static int zram_add(void)
  	device_id = ret;
  
  	init_rwsem(&zram->init_lock);
