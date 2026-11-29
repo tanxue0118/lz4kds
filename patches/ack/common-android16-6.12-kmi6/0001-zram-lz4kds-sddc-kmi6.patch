@@ -1057,9 +1057,10 @@ new file mode 100644
 +#endif /* _LZ4KD_H */
 diff --git a/drivers/block/zram/sddc/lz4kd/lz4kd_decode.c b/drivers/block/zram/sddc/lz4kd/lz4kd_decode.c
 new file mode 100644
+index 0000000..f80e10d
 --- /dev/null
 +++ b/drivers/block/zram/sddc/lz4kd/lz4kd_decode.c
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,239 @@
 +// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
 +/*
 + * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
@@ -1148,48 +1149,29 @@ new file mode 100644
 +	return true;
 +}
 +
-+static void out_repeat_overlap(
++static void out_repeat(
++	uint_fast32_t size,
 +	uint_fast32_t offset,
 +	uint8_t *out_at,
-+	const uint8_t *out_from,
-+	const uint8_t *const out_copy_end)
++	const uint8_t *out_from)
 +{
-+	enum {
-+		COPY_MIN = R_COPY_MIN >> 1,
-+		OFFSET_LIMIT = COPY_MIN >> 1
-+	};
-+	m_copy(out_at, out_from, COPY_MIN);
-+/* (1 < offset < R_COPY_MIN/2) && out_copy_end + R_COPY_SAFE_2X  <= out_end */
-+	out_at += offset;
-+	if (offset <= OFFSET_LIMIT)
-+		offset <<= 1;
-+	do {
-+		m_copy(out_at, out_from, COPY_MIN);
-+		out_at += offset;
-+		if (offset <= OFFSET_LIMIT)
-+			offset <<= 1;
-+	} while (out_at - out_from < R_COPY_MIN);
-+	while_lt_copy_2x_as_x2(out_at, out_from, out_copy_end, R_COPY_MIN);
-+}
++	size_t filled;
 +
-+static void out_repeat_slow(
-+	uint_fast32_t r_bytes_max,
-+	uint_fast32_t offset,
-+	uint8_t *out_at,
-+	const uint8_t *out_from,
-+	const uint8_t *const out_copy_end,
-+	const uint8_t *const out_safe_end)
-+{
-+	if (offset > 1 && out_copy_end <= out_safe_end) {
-+		out_repeat_overlap(offset, out_at, out_from, out_copy_end);
-+	} else {
-+		if (offset == 1) {
-+			m_set(out_at, *out_from, r_bytes_max);
-+		} else {
-+			do
-+				*out_at++ = *out_from++;
-+			while (out_at < out_copy_end);
-+		}
++	if (offset == 1) {
++		m_set(out_at, *out_from, size);
++		return;
++	}
++
++	/* Seed one period, then extend it using only initialized bytes.
++	 * Each copy ends before its destination starts, even for small offsets.
++	 */
++	filled = min_u64(size, offset);
++	m_copy(out_at, out_from, filled);
++	while (filled < size) {
++		size_t chunk = min_u64(filled, size - filled);
++
++		m_copy(out_at + filled, out_at, chunk);
++		filled += chunk;
 +	}
 +}
 +
@@ -1241,14 +1223,8 @@ new file mode 100644
 +			   out_copy_end <= out_safe_end)) {
 +			copy_2x_as_x2_while_lt(out_at, out_from, out_copy_end,
 +					       R_COPY_MIN);
-+		} else if (likely(offset >= (R_COPY_MIN >> 1) &&
-+				  out_copy_end <= out_safe_end)) {
-+			m_copy(out_at, out_from, R_COPY_MIN);
-+			out_at += offset;
-+			while_lt_copy_x(out_at, out_from, out_copy_end, R_COPY_MIN);
 +		} else {
-+			out_repeat_slow(r_bytes_max, offset, out_at, out_from,
-+				out_copy_end, out_safe_end);
++			out_repeat(r_bytes_max, offset, out_at, out_from);
 +		}
 +		out_at = out_copy_end;
 +	}
@@ -2374,7 +2350,7 @@ diff --git a/drivers/block/zram/sddc/zram_sddc.c b/drivers/block/zram/sddc/zram_
 new file mode 100644
 --- /dev/null
 +++ b/drivers/block/zram/sddc/zram_sddc.c
-@@ -0,0 +1,3198 @@
+@@ -0,0 +1,3193 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <linux/atomic.h>
@@ -2787,13 +2763,11 @@ new file mode 100644
 +	if (WARN_ON_ONCE(!state))
 +		return false;
 +
-+	/* Consume only our reservation; never overwrite a concurrent node.
-+	 * __xa_insert() fails with -EBUSY if another owner won the race, so the
-+	 * check-then-store stays single-shot under the array lock. */
++	/* Replace only the reservation observed under xa_lock. */
 +	xa_lock_irqsave(&sddc->slot_states, flags);
 +	if (xas_load(&xas) == XA_ZERO_ENTRY)
-+		installed = !__xa_insert(&sddc->slot_states, index, state,
-+					 GFP_ATOMIC);
++		installed = !xa_is_err(__xa_store(&sddc->slot_states, index,
++						  state, GFP_ATOMIC));
 +	xa_unlock_irqrestore(&sddc->slot_states, flags);
 +
 +	return installed;
@@ -2980,17 +2954,14 @@ new file mode 100644
 +static bool zram_sddc_ref_publish(struct zram_sddc *sddc,
 +		struct zram_sddc_ref *ref)
 +{
++	XA_STATE(xas, &sddc->refs, ref->cookie.id);
 +	unsigned long flags;
 +	bool published = false;
 +
 +	xa_lock_irqsave(&sddc->refs, flags);
-+	if (xa_load(&sddc->refs, ref->cookie.id) == NULL) {
-+		/* A NULL load hides XA_ZERO_ENTRY only when the slot is empty or
-+		 * reserved; __xa_insert() is the primitive that consumes a
-+		 * reservation atomically, and -EBUSY means someone else won. */
-+		published = !__xa_insert(&sddc->refs, ref->cookie.id, ref,
-+					 GFP_ATOMIC);
-+	}
++	if (xas_load(&xas) == XA_ZERO_ENTRY)
++		published = !xa_is_err(__xa_store(&sddc->refs, ref->cookie.id,
++						  ref, GFP_ATOMIC));
 +	xa_unlock_irqrestore(&sddc->refs, flags);
 +	return published;
 +}

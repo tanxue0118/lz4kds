@@ -1659,10 +1659,9 @@ index 0000000..4c47269
 +#endif /* _LZ4KD_PRIVATE_H */
 diff --git a/drivers/block/zram/sddc/zram_sddc.c b/drivers/block/zram/sddc/zram_sddc.c
 new file mode 100644
-index 0000000..343c537
+index 0000000..c294788
 --- /dev/null
-+++ b/drivers/block/zram/sddc/zram_sddc.c
-@@ -0,0 +1,3240 @@
+@@ -0,0 +1,3329 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <linux/atomic.h>
@@ -2018,20 +2017,30 @@ index 0000000..343c537
 +{
 +	u32 chunk = index >> ZRAM_SDDC_MUTATION_CHUNK_BITS;
 +
-+	if (!sddc->mutation_seq || chunk >= ZRAM_SDDC_MUTATION_CHUNKS(sddc->nr_slots))
++	if (!sddc->mutation_seq || index >= sddc->nr_slots)
 +		return NULL;
-+	return sddc->mutation_seq[chunk];
++	return smp_load_acquire(&sddc->mutation_seq[chunk]);
 +}
 +
-+/* Read the stamp.  A chunk that was never observed reads as 0, which is the
-+ * same value a freshly reserved slot has, so callers keep working unchanged. */
-+static u32 zram_sddc_mutation_get(struct zram_sddc *sddc, u32 index)
++/* Slot lock protects the stamp.  Zero is valid only in a published chunk. */
++static bool zram_sddc_mutation_get_locked(struct zram_sddc *sddc, u32 index,
++		u32 *stamp)
 +{
 +	u32 *chunk = zram_sddc_mutation_chunk(sddc, index);
 +
 +	if (!chunk)
-+		return 0;
-+	return chunk[index & (ZRAM_SDDC_MUTATION_CHUNK - 1)];
++		return false;
++	*stamp = chunk[index & (ZRAM_SDDC_MUTATION_CHUNK - 1)];
++	return true;
++}
++
++static bool zram_sddc_mutation_matches_locked(struct zram_sddc *sddc,
++		u32 index, u32 expected)
++{
++	u32 stamp;
++
++	return zram_sddc_mutation_get_locked(sddc, index, &stamp) &&
++		stamp == expected;
 +}
 +
 +/* Free every lazily allocated chunk plus the pointer array itself. */
@@ -2048,35 +2057,30 @@ index 0000000..343c537
 +	sddc->mutation_seq = NULL;
 +}
 +
-+/* Allocate the chunk that owns @index.  Returns NULL when the index is out of
-+ * range or the tiny (4 KiB) chunk allocation fails; callers treat that as "the
-+ * stamp cannot advance", which is the same graceful degradation SDDC already
-+ * applies when a reservation cannot be taken. */
-+static u32 *zram_sddc_mutation_chunk_ensure(struct zram_sddc *sddc, u32 index)
++/* Prepare tracking before taking an observation key, under its slot lock.
++ * Other slots in this chunk use different locks.  Pair the fully ordered
++ * cmpxchg() publication with the acquire load in mutation_chunk().
++ * Chunks are never removed while observation or slot operations can run.
++ */
++static bool zram_sddc_mutation_prepare_locked(struct zram_sddc *sddc,
++		u32 index)
 +{
 +	u32 chunk = index >> ZRAM_SDDC_MUTATION_CHUNK_BITS;
-+	u32 *p, *old;
++	u32 *p;
 +
-+	if (!sddc->mutation_seq ||
-+	    chunk >= ZRAM_SDDC_MUTATION_CHUNKS(sddc->nr_slots))
-+		return NULL;
++	if (zram_sddc_mutation_chunk(sddc, index))
++		return true;
++	if (!sddc->mutation_seq || index >= sddc->nr_slots ||
++	    READ_ONCE(sddc->stopping))
++		return false;
 +
-+	p = sddc->mutation_seq[chunk];
-+	if (p)
-+		return p;
-+
-+	p = kzalloc(sizeof(u32) * ZRAM_SDDC_MUTATION_CHUNK, GFP_ATOMIC);
++	p = kzalloc(sizeof(*p) * ZRAM_SDDC_MUTATION_CHUNK,
++			GFP_ATOMIC | __GFP_NOWARN);
 +	if (!p)
-+		return NULL;
-+	/* A racing observer may have installed its own chunk first; keep theirs
-+	 * and drop ours.  cmpxchg() on a pointer slot returns the previous value,
-+	 * so a non-NULL old means we lost the race. */
-+	old = cmpxchg(&sddc->mutation_seq[chunk], NULL, p);
-+	if (old) {
++		return zram_sddc_mutation_chunk(sddc, index) != NULL;
++	if (cmpxchg(&sddc->mutation_seq[chunk], NULL, p))
 +		kfree(p);
-+		return old;
-+	}
-+	return p;
++	return true;
 +}
 +
 +static bool zram_sddc_state_identity_changed(
@@ -2089,7 +2093,7 @@ index 0000000..343c537
 +		return false;
 +
 +	zram_sddc_slot_lock(zram, index);
-+	changed = zram_sddc_mutation_get(sddc, index) != mutation_seq;
++	changed = !zram_sddc_mutation_matches_locked(sddc, index, mutation_seq);
 +	zram_sddc_slot_unlock(zram, index);
 +	return changed;
 +}
@@ -2157,7 +2161,7 @@ index 0000000..343c537
 +static void zram_sddc_mutation_advance_locked(struct zram_sddc *sddc,
 +		u32 index)
 +{
-+	u32 *chunk = zram_sddc_mutation_chunk_ensure(sddc, index);
++	u32 *chunk = zram_sddc_mutation_chunk(sddc, index);
 +	u32 *stamp;
 +
 +	if (!chunk)
@@ -2448,7 +2452,8 @@ index 0000000..343c537
 +
 +	if (key->index >= sddc->nr_slots)
 +		return false;
-+	if (zram_sddc_mutation_get(sddc, key->index) != key->mutation_seq)
++	if (!zram_sddc_mutation_matches_locked(sddc, key->index,
++			key->mutation_seq))
 +		return false;
 +	state_entry = zram_sddc_state_load_raw(sddc, key->index);
 +	/* A conversion reserves its target before taking this lock.  That
@@ -2850,8 +2855,15 @@ index 0000000..343c537
 +	    zram_sddc_test_flag(zram, candidate->index, ZRAM_UNDER_WB))
 +		goto unlock;
 +
++	/* An indexed slot already has a chunk.  A candidate without one has
++	 * no stable identity, so reject it before mapping or pinning anything.
++	 */
++	if (!zram_sddc_mutation_get_locked(sddc, candidate->index,
++			&source->key.mutation_seq)) {
++		atomic64_inc(&sddc->stats.dropped);
++		goto unlock;
++	}
 +	source->key.index = candidate->index;
-+	source->key.mutation_seq = zram_sddc_mutation_get(sddc, candidate->index);
 +	if (state && state->kind == ZRAM_SDDC_REF) {
 +		source->cookie = state->ref;
 +		source->ref = zram_sddc_ref_pin(sddc, &state->ref);
@@ -2914,8 +2926,8 @@ index 0000000..343c537
 +		return NULL;
 +
 +	zram_sddc_slot_lock(zram, source->key.index);
-+	if (zram_sddc_mutation_get(sddc, source->key.index) !=
-+			source->key.mutation_seq ||
++	if (!zram_sddc_mutation_matches_locked(sddc, source->key.index,
++			source->key.mutation_seq) ||
 +		zram_sddc_state_load_raw(sddc, source->key.index) !=
 +				XA_ZERO_ENTRY ||
 +	    zram->table[source->key.index].handle != source->key.handle ||
@@ -3518,10 +3530,9 @@ index 0000000..343c537
 +			zram_sddc_observe_workfn);
 +	}
 +
-+	/* Only the chunk *pointer* array is allocated up front: four bytes per
-+	 * 1024 slots, i.e. 22.6 KiB at 22 GiB.  The chunks themselves are
-+	 * allocated on first observation, so metadata no longer scales with the
-+	 * advertised disk size. */
++	/* Allocate one pointer per 1024 slots up front.  Back each chunk on
++	 * its first eligible observation and retain it until destroy().
++	 */
 +	sddc->mutation_seq = vzalloc(array_size(
 +			ZRAM_SDDC_MUTATION_CHUNKS(nr_pages),
 +			sizeof(*sddc->mutation_seq)));
@@ -3787,7 +3798,7 @@ index 0000000..343c537
 +	u32 prio;
 +
 +	memset(key, 0, sizeof(*key));
-+	if (!sddc || index >= sddc->nr_slots)
++	if (!sddc || index >= sddc->nr_slots || READ_ONCE(sddc->stopping))
 +		return;
 +	/* Treat an in-flight XA_ZERO_ENTRY reservation as ineligible too.  The
 +	 * owner will requeue the slot after aborting, so producers must not build
@@ -3810,8 +3821,13 @@ index 0000000..343c537
 +	    !zcomp_supports_delta(zram->comps[prio]))
 +		return;
 +
++	if (!zram_sddc_mutation_prepare_locked(sddc, index) ||
++	    !zram_sddc_mutation_get_locked(sddc, index, &key->mutation_seq)) {
++		atomic64_inc(&sddc->stats.dropped);
++		return;
++	}
++
 +	key->index = index;
-+	key->mutation_seq = zram_sddc_mutation_get(sddc, index);
 +	key->handle = handle;
 +	key->size = size;
 +	key->prio = prio;
@@ -3875,7 +3891,9 @@ index 0000000..343c537
 +	memset(snapshot, 0, sizeof(*snapshot));
 +	if (!sddc || index >= sddc->nr_slots)
 +		return;
-+	snapshot->mutation_seq = zram_sddc_mutation_get(sddc, index);
++	if (!zram_sddc_mutation_get_locked(sddc, index,
++			&snapshot->mutation_seq))
++		return;
 +	state = zram_sddc_state_load_locked(sddc, index);
 +	if (!state)
 +		return;
@@ -3887,7 +3905,10 @@ index 0000000..343c537
 +		const struct zram_sddc_snapshot *snapshot)
 +{
 +	struct zram_sddc_snapshot current_snapshot;
++	struct zram_sddc *sddc = zram->sddc;
 +
++	if (!sddc || !zram_sddc_mutation_chunk(sddc, index))
++		return false;
 +	zram_sddc_snapshot_locked(zram, index, &current_snapshot);
 +	return current_snapshot.mutation_seq == snapshot->mutation_seq &&
 +		current_snapshot.kind == snapshot->kind &&
@@ -3921,7 +3942,9 @@ index 0000000..343c537
 +	const struct zram_sddc_delta_header *header = wire;
 +	struct zcomp *comp = NULL;
 +	struct zcomp_strm *zstrm = NULL;
++	const void *restored;
 +	unsigned int stream_size;
++	u32 target_size = 0;
 +	size_t output_size;
 +	void *ref_data;
 +	bool delta;
@@ -3932,8 +3955,11 @@ index 0000000..343c537
 +	delta = kind == ZRAM_SDDC_DELTA;
 +	if (!delta && kind != ZRAM_SDDC_REF && kind != ZRAM_SDDC_ALIAS)
 +		return -EIO;
-+	if (delta && !zram_sddc_delta_header_valid(ref, header, wire_size))
-+		return -EIO;
++	if (delta) {
++		if (!zram_sddc_delta_header_valid(ref, header, wire_size))
++			return -EIO;
++		target_size = le32_to_cpu(header->target_size);
++	}
 +
 +	if (delta || (full_page && ref->size != PAGE_SIZE)) {
 +		comp = sddc->zram->comps[ref->prio];
@@ -3953,24 +3979,22 @@ index 0000000..343c537
 +		goto out;
 +	}
 +
-+	stream_size = PAGE_SIZE;
-+	ret = zcomp_decompress_delta(zstrm, (const u8 *)wire + sizeof(*header),
-+				     wire_size - sizeof(*header), ref_data,
-+				     ref->size, zstrm->buffer, &stream_size);
++	ret = zcomp_decompress_delta_borrowed(zstrm,
++			(const u8 *)wire + sizeof(*header),
++			wire_size - sizeof(*header), ref_data, ref->size,
++			&restored, &stream_size);
 +	zs_unmap_object(sddc->zram->mem_pool, ref->handle);
-+	if (ret || stream_size != le32_to_cpu(header->target_size)) {
++	if (ret || !restored || stream_size != target_size) {
 +		ret = -EIO;
 +		goto out;
 +	}
 +
-+	if (!full_page) {
-+		memcpy(dst, zstrm->buffer, stream_size);
++	/* Consume the borrowed window before releasing this same stream. */
++	if (!full_page || stream_size == PAGE_SIZE) {
++		memcpy(dst, restored, stream_size);
 +		output_size = stream_size;
-+	} else if (stream_size == PAGE_SIZE) {
-+		memcpy(dst, zstrm->buffer, PAGE_SIZE);
-+		output_size = PAGE_SIZE;
 +	} else {
-+		ret = zcomp_decompress(zstrm, zstrm->buffer, stream_size, dst);
++		ret = zcomp_decompress(zstrm, restored, stream_size, dst);
 +		output_size = PAGE_SIZE;
 +	}
 +
@@ -3997,7 +4021,8 @@ index 0000000..343c537
 +		return -EAGAIN;
 +	state = zram_sddc_state_load_locked(sddc, index);
 +	if (expected &&
-+	    (zram_sddc_mutation_get(sddc, index) != expected->mutation_seq ||
++	    (!zram_sddc_mutation_matches_locked(sddc, index,
++			expected->mutation_seq) ||
 +	     !state || state->kind != expected->kind ||
 +	     !zram_sddc_cookie_equal(&state->ref, &expected->ref)))
 +		return -EAGAIN;
@@ -4187,7 +4212,7 @@ index 0000000..343c537
 +	if (!sddc)
 +		return;
 +	index = key->index;
-+	if (index >= sddc->nr_slots) {
++	if (!zram_sddc_mutation_chunk(sddc, index)) {
 +		atomic64_inc(&sddc->stats.dropped);
 +		goto put_manager;
 +	}
@@ -4683,7 +4708,7 @@ index 0000000..343c537
 +	struct zram_sddc_test_ctx *ctx = test->priv;
 +	struct zram_sddc_slot_state *state;
 +	struct zram_sddc_snapshot snapshot;
-+	u64 reservation_seq = 73;
++	u32 reservation_seq = 73;
 +
 +	ctx->mutation_stamps[0] = reservation_seq;
 +	KUNIT_ASSERT_TRUE(test, xa_empty(&ctx->sddc.slot_states));
@@ -4741,14 +4766,76 @@ index 0000000..343c537
 +	zram_sddc_state_abort(&ctx->sddc, key.index, key.mutation_seq, state);
 +}
 +
++static void zram_sddc_missing_mutation_test(struct kunit *test)
++{
++	struct zram_sddc_test_ctx *ctx = test->priv;
++	struct zram_sddc_job_key key = {
++		.index = 0,
++		.handle = 0x1234,
++		.size = PAGE_SIZE,
++		.prio = ZRAM_PRIMARY_COMP,
++	};
++	struct zram_sddc_candidate candidate = { .index = 0 };
++	struct zram_sddc_job_key target = { .index = 1 };
++	struct zram_sddc_job_key observed;
++	struct zram_sddc_snapshot snapshot;
++	struct zram_sddc_source source;
++	bool matches, advanced;
++	u32 stamp = 42;
++
++	ctx->table[0].handle = key.handle;
++	zram_sddc_set_obj_size(&ctx->zram, 0, key.size);
++	/* A normal observer can never capture a key against missing storage.
++	 * Disable the pointer table to deterministically fail preparation.
++	 */
++	ctx->sddc.mutation_seq = NULL;
++	zram_sddc_slot_lock(&ctx->zram, 0);
++	zram_sddc_slot_stored_locked(&ctx->zram, 0);
++	zram_sddc_job_key_locked(&ctx->zram, 0, &observed);
++	zram_sddc_snapshot_locked(&ctx->zram, 0, &snapshot);
++	matches = zram_sddc_snapshot_matches_locked(&ctx->zram, 0, &snapshot);
++	advanced = zram_sddc_mutation_get_locked(&ctx->sddc, 0, &stamp);
++	zram_sddc_slot_unlock(&ctx->zram, 0);
++	KUNIT_EXPECT_EQ(test, observed.handle, 0UL);
++	KUNIT_EXPECT_FALSE(test, matches);
++	KUNIT_EXPECT_FALSE(test, advanced);
++	KUNIT_EXPECT_EQ(test, stamp, 42U);
++	KUNIT_EXPECT_FALSE(test, zram_sddc_test_job_matches(ctx, &key));
++	KUNIT_EXPECT_FALSE(test, zram_sddc_source_snapshot(&ctx->sddc,
++			&candidate, &target, NULL, &source));
++	KUNIT_EXPECT_NULL(test, source.ref);
++	KUNIT_EXPECT_EQ(test, atomic64_read(&ctx->sddc.stats.dropped), (s64)2);
++	KUNIT_EXPECT_TRUE(test, xa_empty(&ctx->sddc.slot_states));
++
++	/* Zero becomes a valid identity once backed by a chunk.  A write
++	 * reusing the exact handle, size and priority invalidates that key.
++	 */
++	ctx->sddc.mutation_seq = ctx->mutation_seq;
++	zram_sddc_slot_lock(&ctx->zram, 0);
++	zram_sddc_job_key_locked(&ctx->zram, 0, &observed);
++	zram_sddc_slot_unlock(&ctx->zram, 0);
++	KUNIT_EXPECT_EQ(test, observed.handle, key.handle);
++	KUNIT_EXPECT_EQ(test, observed.mutation_seq, 0U);
++	KUNIT_EXPECT_TRUE(test, zram_sddc_test_job_matches(ctx, &observed));
++	zram_sddc_slot_lock(&ctx->zram, 0);
++	zram_sddc_slot_stored_locked(&ctx->zram, 0);
++	zram_sddc_slot_unlock(&ctx->zram, 0);
++	KUNIT_EXPECT_FALSE(test, zram_sddc_test_job_matches(ctx, &observed));
++	KUNIT_EXPECT_TRUE(test, zram_sddc_state_identity_changed(&ctx->sddc,
++			0, observed.mutation_seq));
++	KUNIT_EXPECT_EQ(test, ctx->table[0].handle, key.handle);
++}
++
 +static void zram_sddc_mutation_wrap_test(struct kunit *test)
 +{
 +	struct zram_sddc_test_ctx *ctx = test->priv;
 +
 +	ctx->mutation_stamps[0] = U32_MAX;
++	zram_sddc_slot_lock(&ctx->zram, 0);
 +	zram_sddc_mutation_advance_locked(&ctx->sddc, 0);
 +	KUNIT_EXPECT_EQ(test, ctx->mutation_stamps[0], (u32)1);
 +	zram_sddc_mutation_advance_locked(&ctx->sddc, 0);
++	zram_sddc_slot_unlock(&ctx->zram, 0);
 +	KUNIT_EXPECT_EQ(test, ctx->mutation_stamps[0], (u32)2);
 +}
 +
@@ -4880,6 +4967,7 @@ index 0000000..343c537
 +	KUNIT_CASE(zram_sddc_stale_job_key_test),
 +	KUNIT_CASE(zram_sddc_sparse_reservation_test),
 +	KUNIT_CASE(zram_sddc_reservation_job_test),
++	KUNIT_CASE(zram_sddc_missing_mutation_test),
 +	KUNIT_CASE(zram_sddc_mutation_wrap_test),
 +	KUNIT_CASE(zram_sddc_flatten_snapshot_test),
 +	KUNIT_CASE(zram_sddc_delta_header_test),

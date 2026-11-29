@@ -8,7 +8,7 @@ on:
         type: string
         default: ''
   push:
-    branches: [main, ack-lz4kds-ci, ack-lz4kds-6.12]
+    branches: [main, ack-lz4kds-ci, ack-lz4kds-6.12, ci/lz4kds-sddc-review]
     paths:
       - '.github/workflows/build-6.12.yml'
       - 'patches/ack/common-android16-6.12/**'
@@ -276,6 +276,36 @@ jobs:
           path: ${{ env.ARTIFACT }}/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Run LZ4KDS KUnit on UML
+        if: steps.patches.outputs.variant == 'patched'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$ACK_ROOT/common"
+          cat > "$RUNNER_TEMP/lz4kds.kunitconfig" <<'EOF'
+          CONFIG_KUNIT=y
+          CONFIG_BLOCK=y
+          CONFIG_SYSFS=y
+          CONFIG_CRYPTO=y
+          CONFIG_64BIT=y
+          CONFIG_ZRAM=y
+          CONFIG_ZRAM_BACKEND_LZO=y
+          CONFIG_ZRAM_BACKEND_LZ4=y
+          CONFIG_ZRAM_BACKEND_ZSTD=y
+          CONFIG_ZRAM_SDDC=y
+          CONFIG_ZRAM_SDDC_KUNIT_TEST=y
+          CONFIG_CRYPTO_LZO=y
+          CONFIG_CRYPTO_LZ4=y
+          CONFIG_CRYPTO_ZSTD=y
+          EOF
+          python3 tools/testing/kunit/kunit.py run \
+            --arch=um \
+            --kunitconfig="$RUNNER_TEMP/lz4kds.kunitconfig" \
+            --build_dir="$RUNNER_TEMP/kunit-build" \
+            --jobs=4 \
+            --json="$BUILD_INFO/kunit.json" 'zram-sddc-*' 2>&1 | tee "$BUILD_INFO/kunit.log"
+          test -s "$BUILD_INFO/kunit.json"
 
       - name: Upload build diagnostics
         if: always()
