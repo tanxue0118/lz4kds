@@ -1,22 +1,21 @@
 diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
-index a0a29cf..f8a8fbd 100644
+index a0a29cf..13af56f 100644
 --- a/arch/arm64/configs/gki_defconfig
 +++ b/arch/arm64/configs/gki_defconfig
-@@ -329,6 +329,9 @@ CONFIG_ARM_SCPI_PROTOCOL=y
+@@ -329,6 +329,8 @@ CONFIG_ARM_SCPI_PROTOCOL=y
  # CONFIG_EFI_ARMSTUB_DTB_LOADER is not set
  CONFIG_GNSS=y
  CONFIG_ZRAM=m
 +CONFIG_ZRAM_SDDC=y
-+CONFIG_ZRAM_SDDC_LZ4KD_NEON=y
 +CONFIG_ZRAM_DEF_COMP_LZ4KDS=y
  CONFIG_ZRAM_WRITEBACK=y
  CONFIG_ZRAM_MULTI_COMP=y
  CONFIG_BLK_DEV_LOOP=y
 diff --git a/drivers/block/zram/Kconfig b/drivers/block/zram/Kconfig
-index af20139..1c0503c 100644
+index af20139..701f28c 100644
 --- a/drivers/block/zram/Kconfig
 +++ b/drivers/block/zram/Kconfig
-@@ -15,6 +15,31 @@ config ZRAM
+@@ -15,6 +15,21 @@ config ZRAM
  
  	  See Documentation/admin-guide/blockdev/zram.rst for more information.
  
@@ -30,16 +29,6 @@ index af20139..1c0503c 100644
 +	  zram. This is an opt-in development feature; standard zram
 +	  compressors remain unchanged.
 +
-+config ZRAM_SDDC_LZ4KD_NEON
-+	bool "Use NEON for LZ4KD long-match scan"
-+	depends on ZRAM_SDDC
-+	depends on ARM64 && KERNEL_MODE_NEON
-+	default n
-+	help
-+	  Use the vectorised long-match scan in the LZ4KD encoder. Short
-+	  matches stay on the scalar path. Disable to fall back to the
-+	  scalar implementation at build time.
-+
 +config ZRAM_SDDC_KUNIT_TEST
 +	bool "KUnit tests for LZ4KDS codec and SDDC"
 +	depends on ZRAM_SDDC && KUNIT=y
@@ -48,7 +37,7 @@ index af20139..1c0503c 100644
  choice
  	prompt "Default zram compressor"
  	default ZRAM_DEF_COMP_LZORLE
-@@ -32,6 +57,10 @@ config ZRAM_DEF_COMP_LZ4
+@@ -32,6 +47,10 @@ config ZRAM_DEF_COMP_LZ4
  	bool "lz4"
  	depends on CRYPTO_LZ4
  
@@ -59,7 +48,7 @@ index af20139..1c0503c 100644
  config ZRAM_DEF_COMP_LZO
  	bool "lzo"
  	depends on CRYPTO_LZO
-@@ -51,6 +80,7 @@ config ZRAM_DEF_COMP
+@@ -51,6 +70,7 @@ config ZRAM_DEF_COMP
  	default "lzo-rle" if ZRAM_DEF_COMP_LZORLE
  	default "zstd" if ZRAM_DEF_COMP_ZSTD
  	default "lz4" if ZRAM_DEF_COMP_LZ4
@@ -68,10 +57,10 @@ index af20139..1c0503c 100644
  	default "lz4hc" if ZRAM_DEF_COMP_LZ4HC
  	default "842" if ZRAM_DEF_COMP_842
 diff --git a/drivers/block/zram/Makefile b/drivers/block/zram/Makefile
-index de9e457..c5b0463 100644
+index de9e457..c6a220d 100644
 --- a/drivers/block/zram/Makefile
 +++ b/drivers/block/zram/Makefile
-@@ -1,4 +1,18 @@
+@@ -1,4 +1,16 @@
  # SPDX-License-Identifier: GPL-2.0-only
 -zram-y	:=	zcomp.o zram_drv.o
 +zram-y := zcomp.o zram_drv.o
@@ -84,10 +73,8 @@ index de9e457..c5b0463 100644
 +	sddc/lz4kd/lz4kd_encode_delta.o \
 +	sddc/lz4kd/lz4kd_decode.o
 +
-+zram-$(CONFIG_ZRAM_SDDC_LZ4KD_NEON) += sddc/lz4kd/lz4kd_neon.o
-+CFLAGS_REMOVE_sddc/lz4kd/lz4kd_neon.o += -mgeneral-regs-only
-+CFLAGS_sddc/lz4kd/lz4kd_neon.o += -ffreestanding
-+CFLAGS_sddc/lz4kd/lz4kd_neon.o += -isystem $(shell $(CC) -print-file-name=include)
++# Start with the scalar implementation; NEON can be added after the ACK
++# integration has a bit-for-bit regression suite.
 +
 +obj-$(CONFIG_ZRAM) += zram.o
 +
@@ -620,24 +607,26 @@ index 0000000..0b5696e
 +}
 diff --git a/drivers/block/zram/sddc/lz4kd/lz4kd_encode.c b/drivers/block/zram/sddc/lz4kd/lz4kd_encode.c
 new file mode 100644
-index 0000000..fe14fe9
+index 0000000..2879940
 --- /dev/null
 +++ b/drivers/block/zram/sddc/lz4kd/lz4kd_encode.c
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,435 @@
 +// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
 +/*
 + * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
 + * Description: LZ4K compression algorithm with delta compression
 + */
 +
-+#include <linux/kconfig.h>
++/* Keep the first ACK port on the scalar path until its CPU-hotplug/FP state
++ * handling is integrated and validated for each target branch. */
++#undef CONFIG_KERNEL_MODE_NEON
 +
 +#include "lz4kd.h"
 +
 +#include "lz4kd_private.h"
 +#include "lz4kd_encode_private.h"
 +
-+#if IS_ENABLED(CONFIG_ZRAM_SDDC_LZ4KD_NEON)
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
 +#include <asm/neon.h>
 +#include <asm/simd.h>
 +#include "lz4kd_neon.h"
@@ -854,7 +843,7 @@ index 0000000..fe14fe9
 +			nr_log2, off_log2, check_out);
 +}
 +
-+#if IS_ENABLED(CONFIG_ZRAM_SDDC_LZ4KD_NEON)
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
 +static bool crystal_lz4kd_simd_begin(struct crystal_lz4kd_simd *simd)
 +{
 +	if (!simd->active) {
@@ -869,7 +858,7 @@ index 0000000..fe14fe9
 +
 +void crystal_lz4kd_simd_finish(struct crystal_lz4kd_simd *simd)
 +{
-+#if IS_ENABLED(CONFIG_ZRAM_SDDC_LZ4KD_NEON)
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
 +	if (simd->active) {
 +		kernel_neon_end();
 +		simd->active = false;
@@ -903,7 +892,7 @@ index 0000000..fe14fe9
 +		r += sizeof(uint64_t);
 +	} while (--warmup && likely(r <= in_end_safe));
 +
-+#if IS_ENABLED(CONFIG_ZRAM_SDDC_LZ4KD_NEON)
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
 +	if (!warmup && in_end - r >= 128 &&
 +	    crystal_lz4kd_simd_begin(simd))
 +		return crystal_lz4kd_repeat_end_neon(q, r, in_end);
