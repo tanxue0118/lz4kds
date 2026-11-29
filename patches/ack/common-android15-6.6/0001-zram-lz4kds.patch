@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
-index a0a29cf..13af56f 100644
+index a0a29cf..de24f9c 100644
 --- a/arch/arm64/configs/gki_defconfig
 +++ b/arch/arm64/configs/gki_defconfig
 @@ -329,6 +329,8 @@ CONFIG_ARM_SCPI_PROTOCOL=y
@@ -11,6 +11,11 @@ index a0a29cf..13af56f 100644
  CONFIG_ZRAM_WRITEBACK=y
  CONFIG_ZRAM_MULTI_COMP=y
  CONFIG_BLK_DEV_LOOP=y
+@@ -792,3 +794,4 @@ CONFIG_KUNIT_TEST=m
+ CONFIG_KUNIT_EXAMPLE_TEST=m
+ # CONFIG_KUNIT_DEFAULT_ENABLED is not set
+ # CONFIG_RUNTIME_TESTING_MENU is not set
++CONFIG_ZRAM_SDDC_LZ4KD_NEON=y
 diff --git a/drivers/block/zram/Kconfig b/drivers/block/zram/Kconfig
 index af20139..1c0503c 100644
 --- a/drivers/block/zram/Kconfig
