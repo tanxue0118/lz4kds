@@ -1048,10 +1048,10 @@ index 0000000..2879940
 +}
 diff --git a/drivers/block/zram/sddc/lz4kd/lz4kd_encode_delta.c b/drivers/block/zram/sddc/lz4kd/lz4kd_encode_delta.c
 new file mode 100644
-index 0000000..6cdc1c2
+index 0000000..abbfc76
 --- /dev/null
 +++ b/drivers/block/zram/sddc/lz4kd/lz4kd_encode_delta.c
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,251 @@
 +// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
 +/*
 + * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
@@ -1180,6 +1180,14 @@ index 0000000..6cdc1c2
 +	uint_fast32_t r_bytes_max = 0;
 +	uint_fast32_t probe = 0;
 +	uint16_t *const past_offset = ht + (1 << HT_LOG2);
++	/* Physical capacity and the gain budget are different limits.  When the
++	 * caller passed a tighter output cap the encoder is bounded by it; when it
++	 * only asks for the buffer size we stop as soon as the bytes already
++	 * committed plus the unencoded remainder can no longer fit the budget.
++	 * Without this the encoder kept walking to the end of the page for a
++	 * candidate that could not be accepted anyway. */
++	const uint_fast32_t gain_cap = check_out ? 0 :
++		(uint_fast32_t)(out_end - out);
 +	update_hash_table(ht, in1, in1 + (in - in1));
 +	while (true) {
 +		uint_fast32_t off0 = 0;
@@ -1237,6 +1245,12 @@ index 0000000..6cdc1c2
 +				r_bytes_max, nr_log2, OFF_LOG2, check_out);
 +		if (unlikely(check_out && out_at == NULL))
 +			return LZ4K_STATUS_WRITE_ERROR;
++		/* Give up as soon as even perfectly compressible remaining input
++		 * cannot bring the result under the gain budget.  Returning 0 is the
++		 * documented "no gain" answer, which the caller already treats as a
++		 * discarded candidate; a half-written wire is never handed back. */
++		if (!check_out && (uint_fast32_t)(out_at - out) >= gain_cap)
++			return 0;
 +		if (unlikely((r += r_bytes_max) > in_end_safe))
 +			return r == in_end ? (int)(out_at - out) :
 +				crystal_lz4kd_out_tail(out_at, out_end, out, r,
@@ -1673,10 +1687,10 @@ index 0000000..4c47269
 +#endif /* _LZ4KD_PRIVATE_H */
 diff --git a/drivers/block/zram/sddc/zram_sddc.c b/drivers/block/zram/sddc/zram_sddc.c
 new file mode 100644
-index 0000000..0291b13
+index 0000000..c240517
 --- /dev/null
 +++ b/drivers/block/zram/sddc/zram_sddc.c
-@@ -0,0 +1,3349 @@
+@@ -0,0 +1,3355 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <linux/atomic.h>
@@ -3153,12 +3167,18 @@ index 0000000..0291b13
 +	delta_len = 2 * PAGE_SIZE;
 +	ret = zcomp_compress_delta(zstrm, workspace->ref_data, source.key.size,
 +			target_data, target->size, &delta_len, out_limit);
++	/* The wire header precedes the codec output, so the compressed bytes are
++	 * staged in the stream buffer and copied once behind the header.  This is
++	 * the minimum needed: the header is only known after the reference is
++	 * promoted, and a half-built wire must never reach zsmalloc. */
 +	if (!ret && delta_len && delta_len <= out_limit)
 +		memcpy(delta, zstrm->buffer, delta_len);
 +	else
 +		delta = NULL;
 +	zcomp_stream_put(sddc->zram->comps[target->prio]);
 +	if (!delta) {
++		/* Covers both an explicit no-gain answer (delta_len == 0) and a
++		 * pathological oversize result; neither may be committed. */
 +		atomic64_inc(&sddc->stats.delta_no_gain);
 +		goto out;
 +	}
@@ -5210,10 +5230,10 @@ index 0000000..437440c
 +#endif /* _ZRAM_SDDC_H_ */
 diff --git a/drivers/block/zram/sddc/zram_sddc_codec.c b/drivers/block/zram/sddc/zram_sddc_codec.c
 new file mode 100644
-index 0000000..754b4a0
+index 0000000..515fbb4
 --- /dev/null
 +++ b/drivers/block/zram/sddc/zram_sddc_codec.c
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,182 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <linux/err.h>
@@ -5333,8 +5353,15 @@ index 0000000..754b4a0
 +			out_limit);
 +	if (ret < 0)
 +		return -EINVAL;
-+	if (ret > 0)
++	if (ret > 0) {
 +		*dst_len = ret;
++	} else {
++		/* The encoder answered "no gain" or could not fit the budget.
++		 * Report an empty wire instead of leaving the caller's length
++		 * untouched, which used to rely on its initial value happening to
++		 * exceed out_limit. */
++		*dst_len = 0;
++	}
 +
 +	return 0;
 +}
