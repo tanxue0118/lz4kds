@@ -196,6 +196,7 @@ jobs:
           CONFIG_SYSFS=y
           CONFIG_CRYPTO=y
           CONFIG_64BIT=y
+          CONFIG_HOSTFS=y
           CONFIG_ZRAM=y
           CONFIG_ZRAM_SDDC=y
           CONFIG_ZRAM_SDDC_KUNIT_TEST=y
@@ -208,30 +209,42 @@ jobs:
             --kunitconfig="$RUNNER_TEMP/lz4kds.kunitconfig" \
             --build_dir="$RUNNER_TEMP/kunit-build" \
             --jobs=4 2>&1 | tee "$BUILD_INFO/kunit-build.log"
-          # 6.1 needs the zram objects inside vmlinux, so verify what actually got
-          # configured before blaming the test harness.
-          grep -E '^CONFIG_(UML|MMU|64BIT|KUNIT|ZRAM|ZRAM_SDDC|ZRAM_SDDC_KUNIT_TEST)=' \
+          grep -E '^CONFIG_(UML|MMU|64BIT|HOSTFS|KUNIT|ZRAM|ZRAM_SDDC|ZRAM_SDDC_KUNIT_TEST)=' \
             "$RUNNER_TEMP/kunit-build/.config" | tee "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM=y' "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM_SDDC=y' "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM_SDDC_KUNIT_TEST=y' "$BUILD_INFO/kunit-config.txt"
-          # Ask kunit.py to print the kernel's own stdout: on the 6.1 UML kernel
-          # the harness reports "could not find any KTAP output" without telling
-          # us why, and a bare ./linux invocation panics on root mount because it
-          # misses the arguments kunit.py supplies.
-          python3 tools/testing/kunit/kunit.py run \
-            --arch=um \
-            --kunitconfig="$RUNNER_TEMP/lz4kds.kunitconfig" \
-            --build_dir="$RUNNER_TEMP/kunit-build" \
-            --jobs=4 \
-            --raw_output=all 'zram-sddc-*' 2>&1 | tee "$BUILD_INFO/kunit-raw.log" || true
-          tail -60 "$BUILD_INFO/kunit-raw.log"
-          python3 tools/testing/kunit/kunit.py run \
-            --arch=um \
-            --kunitconfig="$RUNNER_TEMP/lz4kds.kunitconfig" \
-            --build_dir="$RUNNER_TEMP/kunit-build" \
-            --jobs=4 \
-            --json="$BUILD_INFO/kunit.json" 'zram-sddc-*' 2>&1 | tee "$BUILD_INFO/kunit.log"
+          # 6.1 calls prepare_namespace() at the end of kernel_init_freeable(), i.e.
+          # BEFORE kunit_run_all_tests().  A kernel with no mountable root panics in
+          # mount_root() and never reaches the suites, which is exactly the
+          # "could not find any KTAP output" the harness reported.  Give UML a
+          # hostfs root so the boot survives to the KUnit run.
+          mkdir -p "$RUNNER_TEMP/kunit-root"
+          set +e
+          timeout 420 "$RUNNER_TEMP/kunit-build/linux" \
+            mem=1G \
+            "rootfstype=hostfs" "root=$RUNNER_TEMP/kunit-root" \
+            "kunit.filter_glob=zram-sddc-*" \
+            > "$BUILD_INFO/kunit-tap.log" 2>&1
+          run_rc=$?
+          set -e
+          echo "uml exit=$run_rc"
+          grep -c '^KTAP version' "$BUILD_INFO/kunit-tap.log" || true
+          suites_ok=$(grep -cE '^ok [0-9]+ zram-sddc' "$BUILD_INFO/kunit-tap.log" || true)
+          cases_ok=$(grep -cE '^[[:space:]]+ok [0-9]+ zram_sddc_' "$BUILD_INFO/kunit-tap.log" || true)
+          cases_notok=$(grep -cE '^[[:space:]]+not ok [0-9]+ zram_sddc_' "$BUILD_INFO/kunit-tap.log" || true)
+          echo "kunit suites_ok=$suites_ok cases_ok=$cases_ok cases_not_ok=$cases_notok"
+          grep -E '^[[:space:]]*(ok|not ok) [0-9]+ zram[-_]sddc|^# Subtest|^1\.\.' "$BUILD_INFO/kunit-tap.log" | tail -60 || true
+          if ! grep -q '^KTAP version' "$BUILD_INFO/kunit-tap.log"; then
+            echo "::error::UML kernel produced no KTAP output"
+            tail -60 "$BUILD_INFO/kunit-tap.log"
+            exit 1
+          fi
+          if [ "${cases_notok:-0}" -ne 0 ] || [ "${cases_ok:-0}" -lt 24 ]; then
+            echo "::error::LZ4KDS KUnit did not pass ($cases_ok ok / $cases_notok failed, expected 24/0)"
+            exit 1
+          fi
+          echo "LZ4KDS KUnit: $cases_ok cases passed on UML" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build diagnostics
         if: always()
