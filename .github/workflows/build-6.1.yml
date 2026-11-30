@@ -197,13 +197,13 @@ jobs:
           # affect the shipped zram.ko.
           cat >> lib/kunit/executor.c <<'EOF'
 
-/* LZ4KDS CI harness: android14-6.1 has no executor entry point. */
-static int __init kunit_auto_run(void)
-{
-	return kunit_run_all_tests();
-}
-late_initcall(kunit_auto_run);
-EOF
+          /* LZ4KDS CI harness: android14-6.1 has no executor entry point. */
+          static int __init kunit_auto_run(void)
+          {
+          	return kunit_run_all_tests();
+          }
+          late_initcall(kunit_auto_run);
+          EOF
           tail -12 lib/kunit/executor.c
           cat > "$RUNNER_TEMP/lz4kds.kunitconfig" <<'EOF'
           CONFIG_KUNIT=y
