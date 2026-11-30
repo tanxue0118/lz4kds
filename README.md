@@ -1,3 +1,14 @@
+> ## 分支结构（一个内核版本一个分支）
+>
+> | 分支 | 目标内核 | 状态 |
+> |---|---|---|
+> | [`android15-6.6`](../../tree/android15-6.6) | 6.6.118-android15-8（ACK `common-android15-6.6`） | **定版** · tag `v6.6-android15-8-final` |
+> | [`android16-6.12`](../../tree/android16-6.12) | 6.12（ACK `common-android16-6.12`，kmi6 补丁） | 暂停，待真机验证 |
+> | `main` | — | 本导航页，不参与构建 |
+>
+> 补丁与 CI 配置随各分支独立维护。适配新内核时从对应分支开始，不要跨分支改补丁。
+> 历史节点：tag `snapshot-2026-11-27-sddc-chunked`（SDDC 分块 stamp，22 GiB 修复）。
+
 # lz4kds 工作区
 
 **从 AOSP 自建 zram + SDDC**的入口是 [ACK 自建指南](docs/build-own-zram.md)。按运行内核选择 ACK 分支，用官方 Kleaf 先构建标准 zram，再加入功能并验收读回。
