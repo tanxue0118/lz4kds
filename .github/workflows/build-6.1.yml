@@ -214,16 +214,14 @@ jobs:
           grep -q '^CONFIG_ZRAM=y' "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM_SDDC=y' "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM_SDDC_KUNIT_TEST=y' "$BUILD_INFO/kunit-config.txt"
-          # 6.1 calls prepare_namespace() at the end of kernel_init_freeable(), i.e.
-          # BEFORE kunit_run_all_tests().  A kernel with no mountable root panics in
-          # mount_root() and never reaches the suites, which is exactly the
-          # "could not find any KTAP output" the harness reported.  Give UML a
-          # hostfs root so the boot survives to the KUnit run.
-          mkdir -p "$RUNNER_TEMP/kunit-root"
+          # 6.1 runs KUnit suites from a late_initcall, but only when
+          # kunit.enable=1 (the default is off), and kunit_shutdown=halt stops
+          # the boot right after the suites so it never reaches mount_root().
+          nm "$RUNNER_TEMP/kunit-build/vmlinux" | grep -E 'zram_sddc_codec_test_suite|zram_sddc_state_test_suite|__kunit_suites' \
+            | tee "$BUILD_INFO/kunit-symbols.txt" || true
           set +e
           timeout 420 "$RUNNER_TEMP/kunit-build/linux" \
-            mem=1G \
-            "rootfstype=hostfs" "root=$RUNNER_TEMP/kunit-root" \
+            mem=1G console=tty "kunit_shutdown=halt" "kunit.enable=1" \
             "kunit.filter_glob=zram-sddc-*" \
             > "$BUILD_INFO/kunit-tap.log" 2>&1
           run_rc=$?
