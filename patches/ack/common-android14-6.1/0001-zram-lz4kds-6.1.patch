@@ -750,7 +750,7 @@ diff --git a/drivers/block/zram/sddc/zram_sddc.c b/drivers/block/zram/sddc/zram_
 new file mode 100644
 --- /dev/null
 +++ b/drivers/block/zram/sddc/zram_sddc.c
-@@ -0,0 +1,3527 @@
+@@ -0,0 +1,3531 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <linux/atomic.h>
@@ -1035,8 +1035,12 @@ new file mode 100644
 +		zram->table[index].flags &= ~BIT(ZRAM_HUGE);
 +		atomic64_dec(&zram->stats.huge_pages);
 +	}
-+	if (zram_sddc_test_flag(zram, index, ZRAM_INCOMPRESSIBLE))
-+		zram->table[index].flags &= ~BIT(ZRAM_INCOMPRESSIBLE);
++	/*
++	 * 6.1 has no ZRAM_INCOMPRESSIBLE: a page that no algorithm could
++	 * compress is recorded with ZRAM_HUGE by __zram_bvec_write(), and the
++	 * branch above already clears it.  (In the 6.6 multi-comp tree the two
++	 * flags are distinct; here ZRAM_HUGE covers both.)
++	 */
 +}
 +
 +static void zram_sddc_slot_lock(struct zram *zram, u32 index)
