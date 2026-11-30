@@ -1,0 +1,31 @@
+diff --git a/drivers/block/zram/sddc/zram_sddc.c b/drivers/block/zram/sddc/zram_sddc.c
+--- a/drivers/block/zram/sddc/zram_sddc.c
++++ b/drivers/block/zram/sddc/zram_sddc.c
+@@ -2006,6 +2006,15 @@
+ 	zram_sddc_manager_put(sddc);
+ }
+ 
++/*
++ * Bisect switch: with sddc=0 the driver keeps the lz4kds single-page codec and
++ * skips the whole similarity/delta layer.  Default is off in this build so a
++ * device that crashes with SDDC on can still boot and report.
++ */
++static bool zram_sddc_enabled;
++module_param_named(sddc, zram_sddc_enabled, bool, 0644);
++MODULE_PARM_DESC(sddc, "SDDC similarity/delta layer (1=on, 0=lz4kds single-page only)");
++
+ int zram_sddc_create(struct zram *zram, unsigned long nr_pages)
+ {
+ 	struct zram_sddc *sddc;
+@@ -2013,6 +2022,11 @@
+ 
+ 	if (!zram)
+ 		return -EINVAL;
++	if (!zram_sddc_enabled) {
++		pr_info("%s: SDDC disabled (zram.sddc=0), ordinary lz4kds only\n",
++			zram->disk->disk_name);
++		return 0;
++	}
+ 	lockdep_assert_held(&zram->sddc_lifecycle_lock);
+ 	lockdep_assert_held_write(&zram->init_lock);
+ 	if (zram->sddc)
