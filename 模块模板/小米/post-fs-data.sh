@@ -7,10 +7,12 @@
 #   3. boot_count 熔断：连续 3 次未到 boot_completed 自动禁用
 #   4. KO sha256 完整性
 #   5. 空闲四重检查：disksize=0 / initstate=0 / 不在 swaps / 无 holders
-#   6. 依赖加载：zsmalloc 未载则加载随包 stock 副本
-#   7. 失败回滚：insmod 失败立刻还原原厂 zram.ko
+#   6. 依赖加载：zsmalloc 未载则加载随包副本
+#   7. 失败回滚：有原厂 stock KO 就立刻还原；没有就 rmmod + 等重启恢复
 #
-# 本模块只侧载算法，不配置容量；原厂 KO 随包（stock/），回滚永不依赖系统状态
+# 本模块只侧载算法，不配置容量。
+# 方案 A：不要求随包原厂 KO。stock/ 存在则自动回滚，不存在则退化为
+#         "rmmod 后由系统重启自行加载原厂"，两种情况下都不会卡死在半途。
 
 MODDIR=${0%/*}
 LOG=$MODDIR/load.log
@@ -19,6 +21,21 @@ STOCK_ZSM=$MODDIR/stock/zsmalloc.ko
 OURS=$MODDIR/zram.ko
 
 log() { echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$LOG"; }
+
+# 回滚：优先用随包原厂 KO；没有就只卸载，靠重启让系统重新加载原厂
+rollback() {
+	grep -q '^zram ' /proc/modules 2>/dev/null && rmmod zram 2>>"$LOG"
+	if [ -f "$STOCK" ]; then
+		if insmod "$STOCK" 2>>"$LOG"; then
+			log "原厂还原 OK"
+		else
+			log "原厂还原失败（重启后系统自行加载）"
+		fi
+	else
+		log "已卸载自编 zram；无 stock 回滚件，重启后系统自行加载原厂"
+	fi
+	rm -f "$MODDIR/.replacing"
+}
 
 # ── 0. 日志轮转 ──
 [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ] && \
@@ -72,16 +89,30 @@ if [ "$CNT" -ge 3 ]; then
 fi
 
 # ── 4. 设备/内核门禁（安装时已查，此处再防用户跨设备换包）──
-MODEL=$(getprop ro.product.device 2>/dev/null | tr -d ' ')
-EXPECT_MODEL=$(cat "$MODDIR/.target_device" 2>/dev/null | tr -d ' ')
+MODEL=$(getprop ro.product.device 2>/dev/null | tr -d ' \r\n')
+EXPECT_MODEL=$(cat "$MODDIR/.target_device" 2>/dev/null | tr -d ' \r\n')
 if [ -n "$EXPECT_MODEL" ] && [ "$MODEL" != "$EXPECT_MODEL" ]; then
 	log "设备不匹配: expect=$EXPECT_MODEL got=$MODEL，跳过"
 	exit 0
 fi
 
+# 内核门禁：OTA 升级后 uname -r 变了就必须停手 —— 旧的 zram.ko 对不上新内核
+# 的 crc/vermagic，强上就是 Exec format error 甚至 panic
+EXPECT_KERNEL=$(cat "$MODDIR/.target_kernel" 2>/dev/null | tr -d ' \r\n')
+KREL=$(uname -r 2>/dev/null)
+if [ -n "$EXPECT_KERNEL" ]; then
+	case "$KREL" in
+		"$EXPECT_KERNEL"|"$EXPECT_KERNEL"-*) : ;;
+		*)
+			log "内核不匹配: expect=$EXPECT_KERNEL* got=$KREL，跳过（OTA 后用新取证重编）"
+			exit 0
+			;;
+	esac
+fi
+
 # ── 5. KO 完整性（sha256）──
 [ -f "$OURS" ] || { log "FATAL: zram.ko 缺失"; exit 0; }
-[ -f "$STOCK" ] || { log "FATAL: stock/zram.ko 缺失，无法保证回滚"; exit 0; }
+[ -f "$STOCK" ] || log "提示: 无 stock/zram.ko，失败的恢复方式为 rmmod + 重启"
 if command -v sha256sum >/dev/null 2>&1; then
 	WANT=$(cat "$MODDIR/zram.ko.sha256" 2>/dev/null | awk '{print $1}')
 	GOT=$(sha256sum "$OURS" 2>/dev/null | awk '{print $1}')
@@ -124,13 +155,13 @@ MEMFREE=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
 echo "$BID" > "$MODDIR/.replacing" 2>/dev/null
 log "=== 开始热替换 ==="
 
-# 8.1 依赖：zsmalloc 未载则用随包 stock 副本
+# 8.1 依赖：zsmalloc 未载则用随包副本（没有随包副本就直接放弃，不动系统）
 if ! grep -q '^zsmalloc ' /proc/modules 2>/dev/null; then
 	if [ -f "$STOCK_ZSM" ]; then
-		log "加载 stock zsmalloc"
+		log "加载随包 zsmalloc"
 		insmod "$STOCK_ZSM" 2>>"$LOG" || { log "zsmalloc 加载失败，放弃"; rm -f "$MODDIR/.replacing"; exit 0; }
 	else
-		log "无 stock zsmalloc 且内核未载 zsmalloc，放弃（避免符号缺失）"
+		log "内核未载 zsmalloc 且包内无副本，放弃（避免符号缺失）"
 		rm -f "$MODDIR/.replacing"; exit 0
 	fi
 fi
@@ -148,10 +179,8 @@ if insmod "$OURS" 2>>"$LOG"; then
 	log "insmod 成功"
 else
 	RC=$?
-	log "insmod 失败 rc=$RC，还原原厂"
-	grep -q '^zram ' /proc/modules 2>/dev/null && rmmod zram 2>>"$LOG"
-	insmod "$STOCK" 2>>"$LOG" && log "原厂还原 OK" || log "原厂还原失败（重启后系统自行加载）"
-	rm -f "$MODDIR/.replacing"
+	log "insmod 失败 rc=$RC，回滚"
+	rollback
 	exit 0
 fi
 
@@ -159,14 +188,29 @@ fi
 sleep 1
 if [ ! -e /sys/block/zram0 ]; then
 	log "zram0 未出现，回滚"
-	rmmod zram 2>>"$LOG"
-	insmod "$STOCK" 2>>"$LOG"
-	rm -f "$MODDIR/.replacing"; exit 0
+	rollback
+	exit 0
 fi
+
+# 算法必须在磁盘还是 0 的时候写：一旦写过 disksize，内核就会拒绝改算法
 if [ -w /sys/block/zram0/comp_algorithm ]; then
-	echo lz4kds > /sys/block/zram0/comp_algorithm 2>>"$LOG" \
-		&& log "算法已选: lz4kds" \
-		|| log "WARN: 算法写入失败（内核可能不支持），继续观察"
+	AVAIL=$(cat /sys/block/zram0/comp_algorithm 2>/dev/null)
+	case "$AVAIL" in
+		*lz4kds*)
+			if echo lz4kds > /sys/block/zram0/comp_algorithm 2>>"$LOG"; then
+				log "算法已选: lz4kds"
+			else
+				log "WARN: 算法写入失败，继续观察"
+			fi
+			;;
+		*)
+			# 自编 KO 里没有 lz4kds 后端 —— 说明源码/编译配置不对，
+			# 这时候保留这个 KO 毫无意义，直接回滚更安全
+			log "FAIL: KO 未注册 lz4kds（可用: $AVAIL），回滚"
+			rollback
+			exit 0
+			;;
+	esac
 fi
 
 log "zram0 就绪 算法=$(cat /sys/block/zram0/comp_algorithm 2>/dev/null)"
