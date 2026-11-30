@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       ack_commit:
-        description: 'ACK android15-6.6 kernel/common 提交'
+        description: 'ACK android15-6.6 kernel/common 鎻愪氦'
         type: string
         default: 329f9ae918a9e18da3c488e531adf9b7995e2aae
   push:
-    branches: [main, ack-lz4kds-ci, ci/lz4kds-sddc-review]
+    branches: [main]
     paths:
       - '.github/workflows/build.yml'
       - 'patches/ack/**'

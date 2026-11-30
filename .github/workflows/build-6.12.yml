@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       ack_commit:
-        description: 'ACK commit；留空使用 android16-6 KMI 基线 7d13456e459e1ed22794efad0898c8f6569c52f5'
+        description: 'ACK commit锛涚暀绌轰娇鐢?android16-6 KMI 鍩虹嚎 7d13456e459e1ed22794efad0898c8f6569c52f5'
         type: string
         default: ''
   push:
-    branches: [main, ack-lz4kds-ci, ack-lz4kds-6.12, ci/lz4kds-sddc-review]
+    branches: [main, android16-6.12]
     paths:
       - '.github/workflows/build-6.12.yml'
       - 'patches/ack/common-android16-6.12/**'
