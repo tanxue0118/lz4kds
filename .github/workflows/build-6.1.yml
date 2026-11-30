@@ -215,11 +215,17 @@ jobs:
           grep -q '^CONFIG_ZRAM=y' "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM_SDDC=y' "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM_SDDC_KUNIT_TEST=y' "$BUILD_INFO/kunit-config.txt"
-          # Run the UML binary directly once so a crash or a silent "no tests"
-          # shows up verbatim in the diagnostics.
-          timeout 300 "$RUNNER_TEMP/kunit-build/linux" \
-            kunit.filter_glob='zram-sddc-*' > "$BUILD_INFO/kunit-raw.log" 2>&1 || true
-          tail -40 "$BUILD_INFO/kunit-raw.log"
+          # Ask kunit.py to print the kernel's own stdout: on the 6.1 UML kernel
+          # the harness reports "could not find any KTAP output" without telling
+          # us why, and a bare ./linux invocation panics on root mount because it
+          # misses the arguments kunit.py supplies.
+          python3 tools/testing/kunit/kunit.py run \
+            --arch=um \
+            --kunitconfig="$RUNNER_TEMP/lz4kds.kunitconfig" \
+            --build_dir="$RUNNER_TEMP/kunit-build" \
+            --jobs=4 \
+            --raw_output=all 'zram-sddc-*' 2>&1 | tee "$BUILD_INFO/kunit-raw.log" || true
+          tail -60 "$BUILD_INFO/kunit-raw.log"
           python3 tools/testing/kunit/kunit.py run \
             --arch=um \
             --kunitconfig="$RUNNER_TEMP/lz4kds.kunitconfig" \
