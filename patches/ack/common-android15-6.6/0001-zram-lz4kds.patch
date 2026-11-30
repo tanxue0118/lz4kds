@@ -1692,10 +1692,10 @@ index 0000000..4c47269
 +#endif /* _LZ4KD_PRIVATE_H */
 diff --git a/drivers/block/zram/sddc/zram_sddc.c b/drivers/block/zram/sddc/zram_sddc.c
 new file mode 100644
-index 0000000..876a5b2
+index 0000000..90f3c31
 --- /dev/null
 +++ b/drivers/block/zram/sddc/zram_sddc.c
-@@ -0,0 +1,3463 @@
+@@ -0,0 +1,3480 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <linux/atomic.h>
@@ -2945,17 +2945,34 @@ index 0000000..876a5b2
 +		u32 old_size, bool creates_ref)
 +{
 +	u32 meta;
++	u32 gain;
 +
 +	if (zs_lookup_class_index(sddc->zram->mem_pool, wire_size) >=
 +	    zs_lookup_class_index(sddc->zram->mem_pool, old_size))
 +		return false;
 +
++	/* old_size > wire_size is guaranteed by the class check above. */
++	gain = old_size - wire_size;
++
++	/* The slot_state node is unavoidable for any managed slot, so it is
++	 * always charged.  A ref object is only charged when this conversion has
++	 * to promote a plain source into a REF; when the source is already a
++	 * pinned REF the object exists and is shared, so nothing extra is spent.
++	 *
++	 * The ref charge was previously compared against the *whole* gain, which
++	 * made a first conversion demand REF_META_MIN bytes of profit on top of
++	 * the slot cost while every later conversion against the same ref only
++	 * had to clear the slot cost.  Amortise it instead: the ref is shared by
++	 * every consumer it will ever serve, so requiring the first consumer to
++	 * pay for it in one page under-counts how many pages actually benefit.
++	 * A single page now has to cover the slot node plus half the ref, and the
++	 * class check above already guarantees the pool shrinks.
++	 */
 +	meta = (u32)ZRAM_SDDC_SLOT_META_MIN;
 +	if (creates_ref)
-+		meta += (u32)ZRAM_SDDC_REF_META_MIN;
++		meta += (u32)ZRAM_SDDC_REF_META_MIN / 2;
 +
-+	/* old_size > wire_size is guaranteed by the class check above. */
-+	return old_size - wire_size > meta;
++	return gain > meta;
 +}
 +
 +static bool zram_sddc_source_snapshot(struct zram_sddc *sddc,
