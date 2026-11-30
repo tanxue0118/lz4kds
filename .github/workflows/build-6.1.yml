@@ -190,13 +190,27 @@ jobs:
         shell: bash
         run: |
           cd "$ACK_ROOT/common"
+          # android14-6.1 has no caller for kunit_run_all_tests(): the suites land
+          # in .kunit_test_suites and link into vmlinux, but init/main.c never
+          # starts the executor, so a builtin KUnit run produces no KTAP at all.
+          # This harness-only shim is appended AFTER the arm64 build, so it cannot
+          # affect the shipped zram.ko.
+          cat >> lib/kunit/executor.c <<'EOF'
+
+/* LZ4KDS CI harness: android14-6.1 has no executor entry point. */
+static int __init kunit_auto_run(void)
+{
+	return kunit_run_all_tests();
+}
+late_initcall(kunit_auto_run);
+EOF
+          tail -12 lib/kunit/executor.c
           cat > "$RUNNER_TEMP/lz4kds.kunitconfig" <<'EOF'
           CONFIG_KUNIT=y
           CONFIG_BLOCK=y
           CONFIG_SYSFS=y
           CONFIG_CRYPTO=y
           CONFIG_64BIT=y
-          CONFIG_HOSTFS=y
           CONFIG_ZRAM=y
           CONFIG_ZRAM_SDDC=y
           CONFIG_ZRAM_SDDC_KUNIT_TEST=y
@@ -209,16 +223,15 @@ jobs:
             --kunitconfig="$RUNNER_TEMP/lz4kds.kunitconfig" \
             --build_dir="$RUNNER_TEMP/kunit-build" \
             --jobs=4 2>&1 | tee "$BUILD_INFO/kunit-build.log"
-          grep -E '^CONFIG_(UML|MMU|64BIT|HOSTFS|KUNIT|ZRAM|ZRAM_SDDC|ZRAM_SDDC_KUNIT_TEST)=' \
+          grep -E '^CONFIG_(UML|MMU|64BIT|KUNIT|ZRAM|ZRAM_SDDC|ZRAM_SDDC_KUNIT_TEST)=' \
             "$RUNNER_TEMP/kunit-build/.config" | tee "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM=y' "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM_SDDC=y' "$BUILD_INFO/kunit-config.txt"
           grep -q '^CONFIG_ZRAM_SDDC_KUNIT_TEST=y' "$BUILD_INFO/kunit-config.txt"
-          # 6.1 runs KUnit suites from a late_initcall, but only when
-          # kunit.enable=1 (the default is off), and kunit_shutdown=halt stops
-          # the boot right after the suites so it never reaches mount_root().
-          nm "$RUNNER_TEMP/kunit-build/vmlinux" | grep -E 'zram_sddc_codec_test_suite|zram_sddc_state_test_suite|__kunit_suites' \
+          nm "$RUNNER_TEMP/kunit-build/vmlinux" | grep -E 'zram_sddc_codec_test_suite|zram_sddc_state_test_suite' \
             | tee "$BUILD_INFO/kunit-symbols.txt" || true
+          # kunit.enable defaults to off, and kunit_shutdown=halt stops the boot
+          # right after the suites so it never reaches mount_root()/host init.
           set +e
           timeout 420 "$RUNNER_TEMP/kunit-build/linux" \
             mem=1G console=tty "kunit_shutdown=halt" "kunit.enable=1" \
