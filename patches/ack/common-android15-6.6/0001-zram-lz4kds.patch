@@ -1,21 +1,22 @@
 diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
-index a0a29cf..13af56f 100644
+index a0a29cf..f8a8fbd 100644
 --- a/arch/arm64/configs/gki_defconfig
 +++ b/arch/arm64/configs/gki_defconfig
-@@ -329,6 +329,8 @@ CONFIG_ARM_SCPI_PROTOCOL=y
+@@ -329,6 +329,9 @@ CONFIG_ARM_SCPI_PROTOCOL=y
  # CONFIG_EFI_ARMSTUB_DTB_LOADER is not set
  CONFIG_GNSS=y
  CONFIG_ZRAM=m
 +CONFIG_ZRAM_SDDC=y
++CONFIG_ZRAM_SDDC_LZ4KD_NEON=y
 +CONFIG_ZRAM_DEF_COMP_LZ4KDS=y
  CONFIG_ZRAM_WRITEBACK=y
  CONFIG_ZRAM_MULTI_COMP=y
  CONFIG_BLK_DEV_LOOP=y
 diff --git a/drivers/block/zram/Kconfig b/drivers/block/zram/Kconfig
-index af20139..701f28c 100644
+index af20139..1c0503c 100644
 --- a/drivers/block/zram/Kconfig
 +++ b/drivers/block/zram/Kconfig
-@@ -15,6 +15,21 @@ config ZRAM
+@@ -15,6 +15,31 @@ config ZRAM
  
  	  See Documentation/admin-guide/blockdev/zram.rst for more information.
  
@@ -29,6 +30,16 @@ index af20139..701f28c 100644
 +	  zram. This is an opt-in development feature; standard zram
 +	  compressors remain unchanged.
 +
++config ZRAM_SDDC_LZ4KD_NEON
++	bool "Use NEON for LZ4KD long-match scan"
++	depends on ZRAM_SDDC
++	depends on ARM64 && KERNEL_MODE_NEON
++	default n
++	help
++	  Use the vectorised long-match scan in the LZ4KD encoder. Short
++	  matches stay on the scalar path. Disable to fall back to the
++	  scalar implementation at build time.
++
 +config ZRAM_SDDC_KUNIT_TEST
 +	bool "KUnit tests for LZ4KDS codec and SDDC"
 +	depends on ZRAM_SDDC && KUNIT=y
@@ -37,7 +48,7 @@ index af20139..701f28c 100644
  choice
  	prompt "Default zram compressor"
  	default ZRAM_DEF_COMP_LZORLE
-@@ -32,6 +47,10 @@ config ZRAM_DEF_COMP_LZ4
+@@ -32,6 +57,10 @@ config ZRAM_DEF_COMP_LZ4
  	bool "lz4"
  	depends on CRYPTO_LZ4
  
@@ -48,7 +59,7 @@ index af20139..701f28c 100644
  config ZRAM_DEF_COMP_LZO
  	bool "lzo"
  	depends on CRYPTO_LZO
-@@ -51,6 +70,7 @@ config ZRAM_DEF_COMP
+@@ -51,6 +80,7 @@ config ZRAM_DEF_COMP
  	default "lzo-rle" if ZRAM_DEF_COMP_LZORLE
  	default "zstd" if ZRAM_DEF_COMP_ZSTD
  	default "lz4" if ZRAM_DEF_COMP_LZ4
@@ -57,10 +68,10 @@ index af20139..701f28c 100644
  	default "lz4hc" if ZRAM_DEF_COMP_LZ4HC
  	default "842" if ZRAM_DEF_COMP_842
 diff --git a/drivers/block/zram/Makefile b/drivers/block/zram/Makefile
-index de9e457..c6a220d 100644
+index de9e457..c5b0463 100644
 --- a/drivers/block/zram/Makefile
 +++ b/drivers/block/zram/Makefile
-@@ -1,4 +1,16 @@
+@@ -1,4 +1,18 @@
  # SPDX-License-Identifier: GPL-2.0-only
 -zram-y	:=	zcomp.o zram_drv.o
 +zram-y := zcomp.o zram_drv.o
@@ -73,8 +84,10 @@ index de9e457..c6a220d 100644
 +	sddc/lz4kd/lz4kd_encode_delta.o \
 +	sddc/lz4kd/lz4kd_decode.o
 +
-+# Start with the scalar implementation; NEON can be added after the ACK
-+# integration has a bit-for-bit regression suite.
++zram-$(CONFIG_ZRAM_SDDC_LZ4KD_NEON) += sddc/lz4kd/lz4kd_neon.o
++CFLAGS_REMOVE_sddc/lz4kd/lz4kd_neon.o += -mgeneral-regs-only
++CFLAGS_sddc/lz4kd/lz4kd_neon.o += -ffreestanding
++CFLAGS_sddc/lz4kd/lz4kd_neon.o += -isystem $(shell $(CC) -print-file-name=include)
 +
 +obj-$(CONFIG_ZRAM) += zram.o
 +
@@ -607,26 +620,24 @@ index 0000000..0b5696e
 +}
 diff --git a/drivers/block/zram/sddc/lz4kd/lz4kd_encode.c b/drivers/block/zram/sddc/lz4kd/lz4kd_encode.c
 new file mode 100644
-index 0000000..2879940
+index 0000000..fe14fe9
 --- /dev/null
 +++ b/drivers/block/zram/sddc/lz4kd/lz4kd_encode.c
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,433 @@
 +// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
 +/*
 + * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
 + * Description: LZ4K compression algorithm with delta compression
 + */
 +
-+/* Keep the first ACK port on the scalar path until its CPU-hotplug/FP state
-+ * handling is integrated and validated for each target branch. */
-+#undef CONFIG_KERNEL_MODE_NEON
++#include <linux/kconfig.h>
 +
 +#include "lz4kd.h"
 +
 +#include "lz4kd_private.h"
 +#include "lz4kd_encode_private.h"
 +
-+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++#if IS_ENABLED(CONFIG_ZRAM_SDDC_LZ4KD_NEON)
 +#include <asm/neon.h>
 +#include <asm/simd.h>
 +#include "lz4kd_neon.h"
@@ -843,7 +854,7 @@ index 0000000..2879940
 +			nr_log2, off_log2, check_out);
 +}
 +
-+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++#if IS_ENABLED(CONFIG_ZRAM_SDDC_LZ4KD_NEON)
 +static bool crystal_lz4kd_simd_begin(struct crystal_lz4kd_simd *simd)
 +{
 +	if (!simd->active) {
@@ -858,7 +869,7 @@ index 0000000..2879940
 +
 +void crystal_lz4kd_simd_finish(struct crystal_lz4kd_simd *simd)
 +{
-+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++#if IS_ENABLED(CONFIG_ZRAM_SDDC_LZ4KD_NEON)
 +	if (simd->active) {
 +		kernel_neon_end();
 +		simd->active = false;
@@ -892,7 +903,7 @@ index 0000000..2879940
 +		r += sizeof(uint64_t);
 +	} while (--warmup && likely(r <= in_end_safe));
 +
-+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++#if IS_ENABLED(CONFIG_ZRAM_SDDC_LZ4KD_NEON)
 +	if (!warmup && in_end - r >= 128 &&
 +	    crystal_lz4kd_simd_begin(simd))
 +		return crystal_lz4kd_repeat_end_neon(q, r, in_end);
@@ -1687,10 +1698,10 @@ index 0000000..4c47269
 +#endif /* _LZ4KD_PRIVATE_H */
 diff --git a/drivers/block/zram/sddc/zram_sddc.c b/drivers/block/zram/sddc/zram_sddc.c
 new file mode 100644
-index 0000000..c240517
+index 0000000..876a5b2
 --- /dev/null
 +++ b/drivers/block/zram/sddc/zram_sddc.c
-@@ -0,0 +1,3355 @@
+@@ -0,0 +1,3463 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#include <linux/atomic.h>
@@ -1729,6 +1740,13 @@ index 0000000..c240517
 +#define ZRAM_SDDC_MAX_SLOTS	(UINT_MAX - (BITS_PER_LONG - 1))
 +#define ZRAM_SDDC_HASH_SEED		0x1e35a7bdU
 +#define ZRAM_SDDC_DELTA_GAIN_MIN	8
++/* A managed slot is not free: the slot_state node, its XArray entry and (when
++ * the source is promoted) a ref object all carry cost that saved_bytes never
++ * counted.  Require the delta to pay for a conservative share of that
++ * bookkeeping on top of the class win, so a page that saves a few bytes does
++ * not end up costing more than it saves. */
++#define ZRAM_SDDC_SLOT_META_MIN		sizeof(struct zram_sddc_slot_state)
++#define ZRAM_SDDC_REF_META_MIN		sizeof(struct zram_sddc_ref)
 +#define ZRAM_SDDC_DELTA_MIN_SIZE	(PAGE_SIZE / 8)
 +#define ZRAM_SDDC_SIMILARITY_MIN	16
 +#define ZRAM_SDDC_DELTA_MAGIC	0x43444453U
@@ -1819,6 +1837,12 @@ index 0000000..c240517
 +	atomic64_t delta_matches;
 +	atomic64_t delta_small_rejects;
 +	atomic64_t delta_no_gain;
++	atomic64_t delta_meta_rejects;
++	/* Refs whose owning slot is gone: they still hold pool memory but can
++	 * no longer be discovered as candidates, because the index stores a slot
++	 * index and that slot is no longer an ordinary source. */
++	atomic64_t orphan_refs;
++	atomic64_t orphan_ref_bytes;
 +	atomic64_t delta_match_bytes_max;
 +	atomic64_t saved_bytes;
 +	atomic64_t saved_bytes_total;
@@ -1932,7 +1956,11 @@ index 0000000..c240517
 +	bit_spin_unlock(ZRAM_LOCK, &zram->table[index].flags);
 +}
 +
-+static bool zram_sddc_memory_limit_ok(struct zram *zram)
++/* Track the pool high-water mark for diagnostics.  Admission no longer depends
++ * on this value: zram_sddc_transition_fits() decides from the committed size
++ * change before allocating, because the instantaneous sample rejected
++ * conversions that would have freed memory once published. */
++static void zram_sddc_sample_pool_peak(struct zram *zram)
 +{
 +	unsigned long pages = zs_get_total_pages(zram->mem_pool);
 +	long old = atomic_long_read(&zram->stats.max_used_pages);
@@ -1945,7 +1973,32 @@ index 0000000..c240517
 +			break;
 +		old = previous;
 +	}
-+	return !zram->limit_pages || pages <= zram->limit_pages;
++}
++
++/* A conversion temporarily holds the new object while the old one is still
++ * live, so checking the limit after zs_malloc() rejects conversions that would
++ * have reduced memory once committed: the sampler measures the transient peak,
++ * not the outcome.  Account for the commit instead: the old object is freed in
++ * the same critical section that publishes the new one, so the steady-state
++ * change is (new class - old class) and the transient peak is bounded by the
++ * new allocation alone.  Both limits are checked before allocating.
++ */
++static bool zram_sddc_transition_fits(struct zram *zram, u32 new_size,
++		u32 old_size)
++{
++	unsigned long pages;
++
++	if (!zram->limit_pages)
++		return true;
++
++	/* Steady state: a same-or-smaller class can never push us over. */
++	if (zs_lookup_class_index(zram->mem_pool, new_size) <=
++	    zs_lookup_class_index(zram->mem_pool, old_size))
++		return true;
++
++	pages = zs_get_total_pages(zram->mem_pool);
++	/* One page of headroom covers the class rounding of a single object. */
++	return pages + 1 <= zram->limit_pages;
 +}
 +
 +static bool zram_sddc_cookie_equal(const struct zram_sddc_cookie *a,
@@ -2443,6 +2496,21 @@ index 0000000..c240517
 +	return count ? count - 1 : 0;
 +}
 +
++/* A REF outlives its slot: the slot may be freed, rewritten or converted while
++ * consumers still pin the ref.  Once that happens the ref is no longer
++ * reachable as a candidate (the index stores slot indices), yet it keeps
++ * holding pool memory.  Count those so the trade-off is measurable before any
++ * policy change is attempted; detection alone does not alter behaviour.
++ */
++static void zram_sddc_note_ref_orphaned(struct zram_sddc *sddc,
++		const struct zram_sddc_ref *ref)
++{
++	if (!ref)
++		return;
++	atomic64_inc(&sddc->stats.orphan_refs);
++	atomic64_add(ref->size, &sddc->stats.orphan_ref_bytes);
++}
++
 +static void zram_sddc_ref_drop_cookie(struct zram_sddc *sddc,
 +		const struct zram_sddc_cookie *cookie)
 +{
@@ -2871,6 +2939,31 @@ index 0000000..c240517
 +		ZRAM_SDDC_DELTA_GAIN_MIN;
 +}
 +
++/* Admission for a delta conversion.  The old rule only asked for a smaller
++ * zsmalloc class, which let a page that saved a handful of bytes pay for a
++ * slot_state node, an XArray entry and possibly a brand new ref object.  Count
++ * that bookkeeping here so the conversion has to win on net bytes.
++ *
++ * The class check stays first: it is the only thing zsmalloc actually
++ * guarantees, and a same-class target frees no pool memory at all.
++ */
++static bool zram_sddc_delta_net_gain(struct zram_sddc *sddc, u32 wire_size,
++		u32 old_size, bool creates_ref)
++{
++	u32 meta;
++
++	if (zs_lookup_class_index(sddc->zram->mem_pool, wire_size) >=
++	    zs_lookup_class_index(sddc->zram->mem_pool, old_size))
++		return false;
++
++	meta = (u32)ZRAM_SDDC_SLOT_META_MIN;
++	if (creates_ref)
++		meta += (u32)ZRAM_SDDC_REF_META_MIN;
++
++	/* old_size > wire_size is guaranteed by the class check above. */
++	return old_size - wire_size > meta;
++}
++
 +static bool zram_sddc_source_snapshot(struct zram_sddc *sddc,
 +		const struct zram_sddc_candidate *candidate,
 +		const struct zram_sddc_job_key *target, void *payload,
@@ -3184,9 +3277,21 @@ index 0000000..c240517
 +	}
 +
 +	wire_size = sizeof(header) + delta_len;
-+	if (zs_lookup_class_index(sddc->zram->mem_pool, wire_size) >=
-+	    zs_lookup_class_index(sddc->zram->mem_pool, target->size)) {
-+		atomic64_inc(&sddc->stats.delta_no_gain);
++	if (!zram_sddc_delta_net_gain(sddc, wire_size, target->size,
++			source.ordinary)) {
++		/* Split the reason: a class tie is "no gain", while a class win
++		 * that cannot pay for its own bookkeeping is a net-gain reject. */
++		if (zs_lookup_class_index(sddc->zram->mem_pool, wire_size) >=
++		    zs_lookup_class_index(sddc->zram->mem_pool, target->size))
++			atomic64_inc(&sddc->stats.delta_no_gain);
++		else
++			atomic64_inc(&sddc->stats.delta_meta_rejects);
++		goto out;
++	}
++	/* Decide before allocating: the post-malloc check measured the transient
++	 * peak and rejected conversions that shrink memory once committed. */
++	if (!zram_sddc_transition_fits(sddc->zram, wire_size, target->size)) {
++		atomic64_inc(&sddc->stats.limit_rejects);
 +		goto out;
 +	}
 +	handle = zs_malloc(sddc->zram->mem_pool, wire_size,
@@ -3195,11 +3300,7 @@ index 0000000..c240517
 +		atomic64_inc(&sddc->stats.conversion_failures);
 +		goto out;
 +	}
-+	if (!zram_sddc_memory_limit_ok(sddc->zram)) {
-+		atomic64_inc(&sddc->stats.limit_rejects);
-+		atomic64_inc(&sddc->stats.conversion_failures);
-+		goto free_handle;
-+	}
++	zram_sddc_sample_pool_peak(sddc->zram);
 +
 +	/* Reserve only after the codec produced a wire that beats the current
 +	 * object and a handle was obtained.  Both slots are still revalidated
@@ -3821,6 +3922,20 @@ index 0000000..c240517
 +		atomic64_sub(accounted_size, &sddc->stats.delta_bytes);
 +	}
 +	atomic64_sub(saved_size, &sddc->stats.saved_bytes);
++	if (kind == ZRAM_SDDC_REF) {
++		/* The slot that owned this REF is going away.  Consumers may still
++		 * pin it, in which case the ref keeps its pool memory but can no
++		 * longer be found as a candidate.  Record it before the ref is
++		 * dropped, while the cookie is still meaningful. */
++		struct zram_sddc_ref *pinned =
++			zram_sddc_ref_pin(sddc, &cookie);
++
++		if (pinned) {
++			if (zram_sddc_ref_count_without_pin(pinned) > 0)
++				zram_sddc_note_ref_orphaned(sddc, pinned);
++			zram_sddc_ref_put(pinned);
++		}
++	}
 +	if (kind != ZRAM_SDDC_NONE)
 +		zram_sddc_ref_drop_cookie(sddc, &cookie);
 +	kfree(state);
@@ -4235,6 +4350,10 @@ index 0000000..c240517
 +	stats->delta_small_rejects =
 +		atomic64_read(&sddc->stats.delta_small_rejects);
 +	stats->delta_no_gain = atomic64_read(&sddc->stats.delta_no_gain);
++	stats->delta_meta_rejects =
++		atomic64_read(&sddc->stats.delta_meta_rejects);
++	stats->orphan_refs = atomic64_read(&sddc->stats.orphan_refs);
++	stats->orphan_ref_bytes = atomic64_read(&sddc->stats.orphan_ref_bytes);
 +	stats->delta_match_bytes_max =
 +		atomic64_read(&sddc->stats.delta_match_bytes_max);
 +	stats->saved_bytes = atomic64_read(&sddc->stats.saved_bytes);
@@ -5048,10 +5167,10 @@ index 0000000..c240517
 +#endif /* CONFIG_ZRAM_SDDC_KUNIT_TEST */
 diff --git a/drivers/block/zram/sddc/zram_sddc.h b/drivers/block/zram/sddc/zram_sddc.h
 new file mode 100644
-index 0000000..437440c
+index 0000000..34bac1f
 --- /dev/null
 +++ b/drivers/block/zram/sddc/zram_sddc.h
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,179 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef _ZRAM_SDDC_H_
 +#define _ZRAM_SDDC_H_
@@ -5116,6 +5235,9 @@ index 0000000..437440c
 +	u64 delta_matches;
 +	u64 delta_small_rejects;
 +	u64 delta_no_gain;
++	u64 delta_meta_rejects;
++	u64 orphan_refs;
++	u64 orphan_ref_bytes;
 +	u64 delta_match_bytes_max;
 +	u64 saved_bytes;
 +	u64 saved_bytes_total;
@@ -6127,7 +6249,7 @@ index cdefdef..06813fe 100644
  bool zcomp_set_max_streams(struct zcomp *comp, int num_strm);
  #endif /* _ZCOMP_H_ */
 diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
-index 9f8bf07..abafddf 100644
+index 9f8bf07..371ee97 100644
 --- a/drivers/block/zram/zram_drv.c
 +++ b/drivers/block/zram/zram_drv.c
 @@ -139,7 +139,8 @@ static inline bool zram_allocated(struct zram *zram, u32 index)
@@ -6150,7 +6272,7 @@ index 9f8bf07..abafddf 100644
  			goto next;
  
  		if (mode & IDLE_WRITEBACK &&
-@@ -1232,6 +1234,42 @@ static DEVICE_ATTR_RO(mm_stat);
+@@ -1232,6 +1234,47 @@ static DEVICE_ATTR_RO(mm_stat);
  static DEVICE_ATTR_RO(bd_stat);
  #endif
  static DEVICE_ATTR_RO(debug_stat);
@@ -6176,6 +6298,9 @@ index 9f8bf07..abafddf 100644
 +		"deltas: %llu\n"
 +		"alias_hits: %llu\n"
 +		"delta_hits: %llu\n"
++		"delta_meta_rejects: %llu\n"
++		"orphan_refs: %llu\n"
++		"orphan_ref_bytes: %llu\n"
 +		"saved_bytes: %llu\n"
 +		"saved_bytes_total: %llu\n"
 +		"decode_failures: %llu\n"
@@ -6185,7 +6310,9 @@ index 9f8bf07..abafddf 100644
 +		stats.index_busy_skip,
 +		stats.refs,
 +		stats.aliases, stats.deltas, stats.alias_hits,
-+		stats.delta_hits, stats.saved_bytes, stats.saved_bytes_total,
++		stats.delta_hits, stats.delta_meta_rejects, stats.orphan_refs,
++		stats.orphan_ref_bytes,
++		stats.saved_bytes, stats.saved_bytes_total,
 +		stats.decode_failures, stats.flatten_failures);
 +}
 +static DEVICE_ATTR_RO(sddc_stat);
@@ -6193,7 +6320,7 @@ index 9f8bf07..abafddf 100644
  
  static void zram_meta_free(struct zram *zram, u64 disksize)
  {
-@@ -1241,9 +1279,13 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
+@@ -1241,9 +1284,13 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
  	if (!zram->table)
  		return;
  
@@ -6209,7 +6336,7 @@ index 9f8bf07..abafddf 100644
  
  	zs_destroy_pool(zram->mem_pool);
  	vfree(zram->table);
-@@ -1279,6 +1321,7 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
+@@ -1279,6 +1326,7 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
  static void zram_free_page(struct zram *zram, size_t index)
  {
  	unsigned long handle;
@@ -6217,7 +6344,7 @@ index 9f8bf07..abafddf 100644
  
  #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
  	zram->table[index].ac_time = 0;
-@@ -1296,6 +1339,9 @@ static void zram_free_page(struct zram *zram, size_t index)
+@@ -1296,6 +1344,9 @@ static void zram_free_page(struct zram *zram, size_t index)
  
  	zram_set_priority(zram, index, 0);
  
@@ -6227,7 +6354,7 @@ index 9f8bf07..abafddf 100644
  	if (zram_test_flag(zram, index, ZRAM_WB)) {
  		zram_clear_flag(zram, index, ZRAM_WB);
  		free_block_bdev(zram, zram_get_element(zram, index));
-@@ -1313,8 +1359,10 @@ static void zram_free_page(struct zram *zram, size_t index)
+@@ -1313,8 +1364,10 @@ static void zram_free_page(struct zram *zram, size_t index)
  	}
  
  	handle = zram_get_handle(zram, index);
@@ -6239,7 +6366,7 @@ index 9f8bf07..abafddf 100644
  
  	zs_free(zram->mem_pool, handle);
  
-@@ -1382,11 +1430,21 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
+@@ -1382,11 +1435,21 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
  {
  	int ret;
  
@@ -6264,7 +6391,7 @@ index 9f8bf07..abafddf 100644
  	} else {
  		/*
  		 * The slot should be unlocked before reading from the backing
-@@ -1442,6 +1500,7 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
+@@ -1442,6 +1505,7 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
  	struct zcomp_strm *zstrm;
  	unsigned long element = 0;
  	enum zram_pageflags flags = 0;
@@ -6272,7 +6399,7 @@ index 9f8bf07..abafddf 100644
  
  	mem = kmap_atomic(page);
  	if (page_same_filled(mem, &element)) {
-@@ -1551,10 +1610,11 @@ out:
+@@ -1551,10 +1615,11 @@ out:
  		zram_set_handle(zram, index, handle);
  		zram_set_obj_size(zram, index, comp_len);
  	}
@@ -6287,7 +6414,7 @@ index 9f8bf07..abafddf 100644
  	return ret;
  }
  
-@@ -1839,7 +1899,8 @@ static ssize_t recompress_store(struct device *dev,
+@@ -1839,7 +1904,8 @@ static ssize_t recompress_store(struct device *dev,
  		if (zram_test_flag(zram, index, ZRAM_WB) ||
  		    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
  		    zram_test_flag(zram, index, ZRAM_SAME) ||
@@ -6297,7 +6424,7 @@ index 9f8bf07..abafddf 100644
  			goto next;
  
  		err = zram_recompress(zram, index, page, threshold,
-@@ -2026,6 +2087,8 @@ static void zram_destroy_comps(struct zram *zram)
+@@ -2026,6 +2092,8 @@ static void zram_destroy_comps(struct zram *zram)
  
  static void zram_reset_device(struct zram *zram)
  {
@@ -6306,7 +6433,7 @@ index 9f8bf07..abafddf 100644
  	down_write(&zram->init_lock);
  
  	zram->limit_pages = 0;
-@@ -2042,6 +2105,7 @@ static void zram_reset_device(struct zram *zram)
+@@ -2042,6 +2110,7 @@ static void zram_reset_device(struct zram *zram)
  
  	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
  	up_write(&zram->init_lock);
@@ -6314,7 +6441,7 @@ index 9f8bf07..abafddf 100644
  }
  
  static ssize_t disksize_store(struct device *dev,
-@@ -2057,6 +2121,7 @@ static ssize_t disksize_store(struct device *dev,
+@@ -2057,6 +2126,7 @@ static ssize_t disksize_store(struct device *dev,
  	if (!disksize)
  		return -EINVAL;
  
@@ -6322,7 +6449,7 @@ index 9f8bf07..abafddf 100644
  	down_write(&zram->init_lock);
  	if (init_done(zram)) {
  		pr_info("Cannot change disksize for initialized device\n");
-@@ -2085,9 +2150,15 @@ static ssize_t disksize_store(struct device *dev,
+@@ -2085,9 +2155,15 @@ static ssize_t disksize_store(struct device *dev,
  		zram->comps[prio] = comp;
  		zram->num_active_comps++;
  	}
@@ -6338,7 +6465,7 @@ index 9f8bf07..abafddf 100644
  
  	return len;
  
-@@ -2096,6 +2167,7 @@ out_free_comps:
+@@ -2096,6 +2172,7 @@ out_free_comps:
  	zram_meta_free(zram, disksize);
  out_unlock:
  	up_write(&zram->init_lock);
@@ -6346,7 +6473,7 @@ index 9f8bf07..abafddf 100644
  	return err;
  }
  
-@@ -2200,6 +2272,9 @@ static struct attribute *zram_disk_attrs[] = {
+@@ -2200,6 +2277,9 @@ static struct attribute *zram_disk_attrs[] = {
  	&dev_attr_bd_stat.attr,
  #endif
  	&dev_attr_debug_stat.attr,
@@ -6356,7 +6483,7 @@ index 9f8bf07..abafddf 100644
  #ifdef CONFIG_ZRAM_MULTI_COMP
  	&dev_attr_recomp_algorithm.attr,
  	&dev_attr_recompress.attr,
-@@ -2228,6 +2303,8 @@ static int zram_add(void)
+@@ -2228,6 +2308,8 @@ static int zram_add(void)
  	device_id = ret;
  
  	init_rwsem(&zram->init_lock);
