@@ -1,0 +1,125 @@
+name: Build ACK 6.1 control (stock zram)
+
+# Control build: the same pipeline as build-6.1.yml, but only the compiler
+# workaround patch is applied, so zram.ko is byte-for-byte ACK 6.1.138 stock.
+# Purpose: decide whether the device hang comes from our LZ4KDS code or from
+# running an ACK-built zram.ko on the Xiaomi-built (-mi) 6.1 kernel at all.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ack_commit:
+        description: 'ACK android14-6.1 kernel/common 提交'
+        type: string
+        default: 4c7f06c5da944a3a34fb4a73c3d3b0b638ffe5a8
+  push:
+    branches: [android14-6.1-controls]
+    paths:
+      - '.github/workflows/build-6.1-stock.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ack61-stock-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build stock ACK 6.1 zram
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ACK_BRANCH: common-android14-6.1
+      ACK_COMMIT: ${{ inputs.ack_commit || '4c7f06c5da944a3a34fb4a73c3d3b0b638ffe5a8' }}
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Repo and host dependencies
+        shell: bash
+        run: |
+          ACK_ROOT="$RUNNER_TEMP/ack"
+          BUILD_INFO="$RUNNER_TEMP/ack-build-info"
+          DIST="$RUNNER_TEMP/ack-dist"
+          ARTIFACT="$RUNNER_TEMP/ack-stock-artifact"
+          {
+            printf 'ACK_ROOT=%s\n' "$ACK_ROOT"
+            printf 'BUILD_INFO=%s\n' "$BUILD_INFO"
+            printf 'DIST=%s\n' "$DIST"
+            printf 'ARTIFACT=%s\n' "$ARTIFACT"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/bin" "$ACK_ROOT" "$BUILD_INFO" "$DIST" "$ARTIFACT"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libc6-dev libelf-dev libssl-dev libncurses-dev binutils file
+          curl --fail --show-error --silent --location --retry 3 \
+            --output "$RUNNER_TEMP/bin/repo" https://storage.googleapis.com/git-repo-downloads/repo
+          chmod +x "$RUNNER_TEMP/bin/repo"
+          printf '%s\n' "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Sync AOSP kernel and its toolchain
+        shell: bash
+        working-directory: ${{ env.ACK_ROOT }}
+        run: |
+          repo init -u https://android.googlesource.com/kernel/manifest \
+            -b "$ACK_BRANCH" --depth=1 --no-tags
+          repo sync -c --no-tags --fail-fast -j4
+          git -C common fetch --depth=1 https://android.googlesource.com/kernel/common "$ACK_COMMIT"
+          git -C common checkout --detach FETCH_HEAD
+          actual=$(git -C common rev-parse --short=12 HEAD)
+          printf 'ack_commit=%s\n' "$actual" | tee "$BUILD_INFO/build.txt"
+          make -s -C common kernelversion | tee "$BUILD_INFO/kernelversion.txt"
+
+      - name: Apply compiler workaround only
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          # Only the 6.1.138 + new-clang -Werror fix; no LZ4KDS patch at all.
+          git -C "$ACK_ROOT/common" apply --check \
+            "$GITHUB_WORKSPACE/patches/ack/$ACK_BRANCH/0000-clang-6.1.138-proton-pack-unused.patch"
+          git -C "$ACK_ROOT/common" apply --index \
+            "$GITHUB_WORKSPACE/patches/ack/$ACK_BRANCH/0000-clang-6.1.138-proton-pack-unused.patch"
+          git -C "$ACK_ROOT/common" diff --stat
+
+      - name: Build ARM64 GKI with Kleaf
+        shell: bash
+        working-directory: ${{ env.ACK_ROOT }}
+        run: |
+          tools/bazel run --//build/kernel/kleaf:preserve_kbuild_output=true \
+            //common:kernel_aarch64_dist -- --destdir="$DIST" \
+            2>&1 | tee "$BUILD_INFO/build.log"
+
+      - name: Collect stock zram.ko
+        shell: bash
+        run: |
+          find "$DIST" -type f -name zram.ko -print > "$BUILD_INFO/paths.txt"
+          mapfile -t mods < "$BUILD_INFO/paths.txt"
+          if (( ${#mods[@]} != 1 )); then
+            echo "::error::expected exactly one zram.ko, found ${#mods[@]}"
+            exit 1
+          fi
+          ko=${mods[0]}
+          file "$ko" | tee "$BUILD_INFO/ko-file.txt"
+          strings "$ko" | grep -E '^vermagic=' | tee "$BUILD_INFO/vermagic.txt"
+          # A stock build must NOT carry any LZ4KDS symbol.
+          if nm --defined-only "$ko" | grep -qE 'zram_sddc_|crystal_lz4kd_'; then
+            echo "::error::stock zram.ko unexpectedly contains LZ4KDS symbols"
+            exit 1
+          fi
+          nm -u "$ko" | sed 's/^ *U *//' | sort -u > "$BUILD_INFO/ko-imports.txt"
+          wc -l "$BUILD_INFO/ko-imports.txt"
+          cp "$ko" "$ARTIFACT/zram-stock-6.1-android14-11.ko"
+          cp "$ko" "$ARTIFACT/zram.ko"
+          cp "$BUILD_INFO"/{build.txt,kernelversion.txt,ko-file.txt,vermagic.txt,ko-imports.txt} "$ARTIFACT/"
+          ( cd "$ARTIFACT" && sha256sum zram.ko > zram.ko.sha256 )
+
+      - name: Upload stock zram.ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: zram-stock-android14-6.1
+          path: ${{ env.ARTIFACT }}/
+          if-no-files-found: error
+          retention-days: 14
