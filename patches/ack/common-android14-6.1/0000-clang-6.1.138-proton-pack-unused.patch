@@ -1,0 +1,18 @@
+diff --git a/arch/arm64/kernel/proton-pack.c b/arch/arm64/kernel/proton-pack.c
+--- a/arch/arm64/kernel/proton-pack.c
++++ b/arch/arm64/kernel/proton-pack.c
+@@ -888,12 +888,12 @@
+ {
+ 	u8 k = 0;
+ 
+-	static const struct midr_range spectre_bhb_k132_list[] = {
++	static const struct midr_range spectre_bhb_k132_list[] __maybe_unused = {
+ 		MIDR_ALL_VERSIONS(MIDR_CORTEX_X3),
+ 		MIDR_ALL_VERSIONS(MIDR_NEOVERSE_V2),
+ 		{},
+ 	};
+-	static const struct midr_range spectre_bhb_k38_list[] = {
++	static const struct midr_range spectre_bhb_k38_list[] __maybe_unused = {
+ 		MIDR_ALL_VERSIONS(MIDR_CORTEX_A715),
+ 		MIDR_ALL_VERSIONS(MIDR_CORTEX_A720),
+ 		{},

@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec /d/mingw64/mingw64/bin/mingw32-make.exe "$@"

@@ -1,0 +1,2596 @@
+From a276cf10e7d122d89ef6ac0d44a6057de0b1185d Mon Sep 17 00:00:00 2001
+From: whitewhale0612 <2136512929@qq.com>
+Date: Sat, 8 Aug 2026 02:54:18 +0800
+Subject: [PATCH] crystal_hybridswap: port LZ4KD compression algorithm
+
+Signed-off-by: whitewhale0612 <2136512929@qq.com>
+---
+ .../crystal_hybridswap/Kconfig                |  42 +-
+ .../crystal_hybridswap/Makefile               |  17 +
+ .../sddc/crystal_sddc_codec.c                 | 174 +++++++
+ .../sddc/crystal_sddc_codec.h                 |  38 ++
+ .../sddc/crystal_sddc_codec_test.c            | 282 ++++++++++++
+ .../crystal_hybridswap/sddc/lz4kd/lz4kd.h     | 250 ++++++++++
+ .../sddc/lz4kd/lz4kd_decode.c                 | 264 +++++++++++
+ .../sddc/lz4kd/lz4kd_encode.c                 | 431 ++++++++++++++++++
+ .../sddc/lz4kd/lz4kd_encode_delta.c           | 223 +++++++++
+ .../sddc/lz4kd/lz4kd_encode_private.h         | 110 +++++
+ .../sddc/lz4kd/lz4kd_neon.c                   |  49 ++
+ .../sddc/lz4kd/lz4kd_neon.h                   |  11 +
+ .../sddc/lz4kd/lz4kd_private.h                | 188 ++++++++
+ .../crystal_hybridswap/zcomp.c                | 213 ++++++++-
+ .../crystal_hybridswap/zcomp.h                |  46 +-
+ fs/erofs/decompressor.c                       |  16 +-
+ 16 files changed, 2325 insertions(+), 29 deletions(-)
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.c
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.h
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec_test.c
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd.h
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_decode.c
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode.c
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode_delta.c
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode_private.h
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_neon.c
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_neon.h
+ create mode 100644 drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_private.h
+
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/Kconfig b/drivers/crystalfrostwork/crystal_hybridswap/Kconfig
+index b694db068b4b..ea0b443b0f5c 100644
+--- a/drivers/crystalfrostwork/crystal_hybridswap/Kconfig
++++ b/drivers/crystalfrostwork/crystal_hybridswap/Kconfig
+@@ -109,9 +109,43 @@ config CRYSTAL_HYBRIDSWAP_ZRAM_MULTI_COMP
+ 	  extra compressors are configured, without changing the userspace ABI
+ 	  away from zram.
+ 
++config CRYSTAL_HYBRIDSWAP_SDDC
++	bool "Huawei-style SDDC support for Crystal Hybridswap"
++	depends on CRYSTAL_HYBRIDSWAP
++	default n
++	help
++	  Enable the private integration points used by Crystal Hybridswap's
++	  similarity detection and delta-compression data path.  This option is
++	  intentionally disabled by default while the SDDC representation is
++	  opt-in.
++
++config CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD
++	bool "Private LZ4KD delta codec"
++	depends on CRYSTAL_HYBRIDSWAP_SDDC
++	depends on ARM64_4K_PAGES
++	default n
++	help
++	  Build a private copy of Huawei's LZ4KD ordinary and delta codec and
++	  expose it to the Crystal zcomp frontend as "lz4kd".  It does not alter
++	  the kernel Crypto API or register a global compression algorithm.
++
++	  The codec format and its 8 KiB delta window require 4 KiB pages.
++
++config CRYSTAL_HYBRIDSWAP_SDDC_KUNIT_TEST
++	bool "KUnit tests for the private LZ4KD delta codec"
++	depends on KUNIT=y
++	depends on CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD
++	default n
++	help
++	  Test ordinary and delta round trips, raw 4 KiB payloads, malformed
++	  streams, and the full 8 KiB reference/current boundary.  These tests
++	  exercise only the private codec contract; the higher-level SDDC index,
++	  lifetime, and writeback tests are provided with those later phases.
++
+ config CRYSTAL_HYBRIDSWAP_ZRAM_DEF_COMP
+ 	string "Default Crystal Hybridswap zram compressor"
+ 	depends on CRYSTAL_HYBRIDSWAP
++	default "lz4kd" if CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD
+ 	default "lz4kd" if CRYPTO_LZ4KD
+ 	default "lz4" if CRYPTO_LZ4
+ 	default "lzo" if CRYPTO_LZO
+@@ -123,7 +157,7 @@ config CRYSTAL_HYBRIDSWAP_ZRAM_DEF_COMP
+ 	help
+ 	  Select the primary compressor used by the private Crystal Hybridswap
+ 	  zram device before userspace changes /sys/block/zramX/comp_algorithm.
+-	  The value is passed to the kernel crypto compression API, so it must
+-	  name an algorithm supported by the current kernel/zcomp configuration,
+-	  such as lzo, lzo-rle, lz4, lz4kd, or zstd when those backends are
+-	  enabled.
++	  The value must name an algorithm supported by the current zcomp
++	  configuration, such as lzo, lzo-rle, lz4, lz4kd, or zstd.  The private
++	  LZ4KD backend is selected directly and all other algorithms continue to
++	  use the kernel Crypto API.
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/Makefile b/drivers/crystalfrostwork/crystal_hybridswap/Makefile
+index a18141a981c8..9795c17a7a07 100644
+--- a/drivers/crystalfrostwork/crystal_hybridswap/Makefile
++++ b/drivers/crystalfrostwork/crystal_hybridswap/Makefile
+@@ -4,3 +4,20 @@ obj-$(CONFIG_CRYSTAL_HYBRIDSWAP) += zram.o
+ 
+ zram-y := zcomp.o zms.o zram_drv.o core.o \
+ 	zram_bridge.o memcg.o pressure.o stats.o
++
++zram-$(CONFIG_CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD) += \
++	sddc/crystal_sddc_codec.o \
++	sddc/lz4kd/lz4kd_encode.o \
++	sddc/lz4kd/lz4kd_encode_delta.o \
++	sddc/lz4kd/lz4kd_decode.o
++
++ifeq ($(CONFIG_ARM64)$(CONFIG_KERNEL_MODE_NEON),yy)
++zram-$(CONFIG_CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD) += \
++	sddc/lz4kd/lz4kd_neon.o
++CFLAGS_REMOVE_sddc/lz4kd/lz4kd_neon.o += -mgeneral-regs-only
++CFLAGS_sddc/lz4kd/lz4kd_neon.o += -ffreestanding \
++	-isystem $(shell $(CC) -print-file-name=include)
++endif
++
++zram-$(CONFIG_CRYSTAL_HYBRIDSWAP_SDDC_KUNIT_TEST) += \
++	sddc/crystal_sddc_codec_test.o
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.c b/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.c
+new file mode 100644
+index 000000000000..bf4a7c4c26d9
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.c
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <linux/err.h>
++#include <linux/mm.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/vmalloc.h>
++
++#include "crystal_sddc_codec.h"
++#include "lz4kd/lz4kd.h"
++
++#define CRYSTAL_SDDC_BLOCK_SIZE	SZ_4K
++#define CRYSTAL_SDDC_WINDOW_SIZE	(2 * CRYSTAL_SDDC_BLOCK_SIZE)
++
++struct crystal_sddc_codec {
++	void *encode_state;
++	u8 *delta_window;
++};
++
++bool crystal_sddc_codec_available(void)
++{
++	return PAGE_SIZE == CRYSTAL_SDDC_BLOCK_SIZE;
++}
++
++struct crystal_sddc_codec *crystal_sddc_codec_create(void)
++{
++	struct crystal_sddc_codec *codec;
++
++	if (!crystal_sddc_codec_available())
++		return ERR_PTR(-EOPNOTSUPP);
++
++	codec = kzalloc(sizeof(*codec), GFP_KERNEL);
++	if (!codec)
++		return ERR_PTR(-ENOMEM);
++
++	codec->encode_state = kvzalloc(
++		crystal_lz4kd_encode_state_bytes_min(), GFP_KERNEL);
++	codec->delta_window = kvzalloc(CRYSTAL_SDDC_WINDOW_SIZE, GFP_KERNEL);
++	if (!codec->encode_state || !codec->delta_window) {
++		crystal_sddc_codec_destroy(codec);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	return codec;
++}
++
++void crystal_sddc_codec_destroy(struct crystal_sddc_codec *codec)
++{
++	if (!codec)
++		return;
++
++	kvfree(codec->delta_window);
++	kvfree(codec->encode_state);
++	kfree(codec);
++}
++
++int crystal_sddc_codec_compress(struct crystal_sddc_codec *codec,
++		const void *src, unsigned int src_len, void *dst,
++		unsigned int *dst_len)
++{
++	int ret;
++
++	if (!codec || !src || !dst || !dst_len || !*dst_len ||
++	    src_len != CRYSTAL_SDDC_BLOCK_SIZE)
++		return -EINVAL;
++
++	ret = crystal_lz4kd_encode(codec->encode_state, src, dst, src_len,
++				    *dst_len, 0);
++	if (ret < 0)
++		return -EINVAL;
++	if (ret > 0)
++		*dst_len = ret;
++
++	return 0;
++}
++
++int crystal_sddc_codec_decompress(struct crystal_sddc_codec *codec,
++		const void *src, unsigned int src_len, void *dst,
++		unsigned int *dst_len)
++{
++	int ret;
++
++	if (!codec || !src || !src_len || src_len > CRYSTAL_SDDC_BLOCK_SIZE ||
++	    !dst || !dst_len ||
++	    *dst_len != CRYSTAL_SDDC_BLOCK_SIZE)
++		return -EINVAL;
++
++	ret = crystal_lz4kd_decode(src, dst, src_len, *dst_len);
++	if (ret != CRYSTAL_SDDC_BLOCK_SIZE)
++		return -EINVAL;
++
++	*dst_len = ret;
++	return 0;
++}
++
++int crystal_sddc_codec_compress_delta(struct crystal_sddc_codec *codec,
++		const void *ref, unsigned int ref_len, const void *src,
++		unsigned int src_len, void *dst, unsigned int *dst_len,
++		unsigned int out_limit)
++{
++	u8 *current_data;
++	int ret;
++
++	if (!codec || !ref || !ref_len || !src || src_len < 16 || !dst ||
++	    !dst_len || !*dst_len || ref_len > CRYSTAL_SDDC_BLOCK_SIZE ||
++	    src_len > CRYSTAL_SDDC_BLOCK_SIZE ||
++	    ref_len + src_len > CRYSTAL_SDDC_WINDOW_SIZE)
++		return -EINVAL;
++
++	memcpy(codec->delta_window, ref, ref_len);
++	current_data = codec->delta_window + ref_len;
++	memcpy(current_data, src, src_len);
++
++	ret = crystal_lz4kd_encode_delta(codec->encode_state,
++			codec->delta_window, current_data, dst, src_len, *dst_len,
++			out_limit);
++	if (ret < 0)
++		return -EINVAL;
++	if (ret > 0)
++		*dst_len = ret;
++
++	return 0;
++}
++
++int
++crystal_sddc_codec_decompress_delta_borrowed(struct crystal_sddc_codec *codec,
++		const void *src, unsigned int src_len, const void *ref,
++		unsigned int ref_len, const void **restored,
++		unsigned int *restored_len)
++{
++	u8 *current_data;
++	int ret;
++
++	if (!restored || !restored_len)
++		return -EINVAL;
++	*restored = NULL;
++	if (!codec || !src || !src_len ||
++	    src_len > CRYSTAL_SDDC_BLOCK_SIZE || !ref || !ref_len ||
++	    !*restored_len ||
++	    ref_len > CRYSTAL_SDDC_BLOCK_SIZE ||
++	    *restored_len != CRYSTAL_SDDC_BLOCK_SIZE ||
++	    ref_len + *restored_len > CRYSTAL_SDDC_WINDOW_SIZE)
++		return -EINVAL;
++
++	memcpy(codec->delta_window, ref, ref_len);
++	current_data = codec->delta_window + ref_len;
++	ret = crystal_lz4kd_decode_delta(src, codec->delta_window, current_data,
++					 src_len, *restored_len);
++	if (ret <= 0 || ret > *restored_len)
++		return -EINVAL;
++
++	*restored = current_data;
++	*restored_len = ret;
++	return 0;
++}
++
++int crystal_sddc_codec_decompress_delta(struct crystal_sddc_codec *codec,
++		const void *src, unsigned int src_len, const void *ref,
++		unsigned int ref_len, void *dst, unsigned int *dst_len)
++{
++	const void *restored;
++	int ret;
++
++	if (!dst || !dst_len)
++		return -EINVAL;
++
++	ret = crystal_sddc_codec_decompress_delta_borrowed(codec, src, src_len,
++			ref, ref_len, &restored, dst_len);
++	if (ret)
++		return ret;
++
++	memcpy(dst, restored, *dst_len);
++	return 0;
++}
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.h b/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.h
+new file mode 100644
+index 000000000000..617f10df581b
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef _CRYSTAL_SDDC_CODEC_H_
++#define _CRYSTAL_SDDC_CODEC_H_
++
++#include <linux/types.h>
++
++struct crystal_sddc_codec;
++
++bool crystal_sddc_codec_available(void);
++struct crystal_sddc_codec *crystal_sddc_codec_create(void);
++void crystal_sddc_codec_destroy(struct crystal_sddc_codec *codec);
++
++int crystal_sddc_codec_compress(struct crystal_sddc_codec *codec,
++		const void *src, unsigned int src_len, void *dst,
++		unsigned int *dst_len);
++int crystal_sddc_codec_decompress(struct crystal_sddc_codec *codec,
++		const void *src, unsigned int src_len, void *dst,
++		unsigned int *dst_len);
++
++int crystal_sddc_codec_compress_delta(struct crystal_sddc_codec *codec,
++		const void *ref, unsigned int ref_len, const void *src,
++		unsigned int src_len, void *dst, unsigned int *dst_len,
++		unsigned int out_limit);
++int crystal_sddc_codec_decompress_delta(struct crystal_sddc_codec *codec,
++		const void *src, unsigned int src_len, const void *ref,
++		unsigned int ref_len, void *dst, unsigned int *dst_len);
++/*
++ * Restore an ordinary stream into the codec's private delta window. The
++ * returned pointer remains valid while the owning zcomp stream is locked and
++ * until another delta operation uses the same codec.
++ */
++int
++crystal_sddc_codec_decompress_delta_borrowed(struct crystal_sddc_codec *codec,
++		const void *src, unsigned int src_len, const void *ref,
++		unsigned int ref_len, const void **restored,
++		unsigned int *restored_len);
++
++#endif /* _CRYSTAL_SDDC_CODEC_H_ */
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec_test.c b/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec_test.c
+new file mode 100644
+index 000000000000..4bded49270d8
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec_test.c
+@@ -0,0 +1,282 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <kunit/test.h>
++#include <linux/err.h>
++#include <linux/mm.h>
++#include <linux/string.h>
++
++#include "crystal_sddc_codec.h"
++#include "lz4kd/lz4kd.h"
++
++struct crystal_sddc_codec_test_ctx {
++	struct crystal_sddc_codec *codec;
++};
++
++static int crystal_sddc_codec_test_init(struct kunit *test)
++{
++	struct crystal_sddc_codec_test_ctx *ctx;
++
++	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->codec = crystal_sddc_codec_create();
++	if (IS_ERR(ctx->codec))
++		return PTR_ERR(ctx->codec);
++
++	test->priv = ctx;
++	return 0;
++}
++
++static void crystal_sddc_codec_test_exit(struct kunit *test)
++{
++	struct crystal_sddc_codec_test_ctx *ctx = test->priv;
++
++	if (!ctx)
++		return;
++
++	crystal_sddc_codec_destroy(ctx->codec);
++}
++
++static void crystal_sddc_fill_prandom(u8 *buf, size_t len, u32 seed)
++{
++	u32 state = seed;
++	size_t i;
++
++	for (i = 0; i < len; i++) {
++		state ^= state << 13;
++		state ^= state >> 17;
++		state ^= state << 5;
++		buf[i] = state;
++	}
++}
++
++static void crystal_sddc_codec_roundtrip_test(struct kunit *test)
++{
++	struct crystal_sddc_codec_test_ctx *ctx = test->priv;
++	unsigned int encoded_len = 2 * PAGE_SIZE;
++	unsigned int decoded_len = PAGE_SIZE;
++	u8 *encoded = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++	u8 *decoded = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	u8 *page = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	int ret;
++
++	KUNIT_ASSERT_NOT_NULL(test, encoded);
++	KUNIT_ASSERT_NOT_NULL(test, decoded);
++	KUNIT_ASSERT_NOT_NULL(test, page);
++	memset(page, 0x5a, PAGE_SIZE);
++
++	ret = crystal_sddc_codec_compress(ctx->codec, page, PAGE_SIZE,
++					  encoded, &encoded_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_LT(test, encoded_len, (unsigned int)PAGE_SIZE);
++
++	ret = crystal_sddc_codec_decompress(ctx->codec, encoded, encoded_len,
++					    decoded, &decoded_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_EXPECT_EQ(test, decoded_len, (unsigned int)PAGE_SIZE);
++	KUNIT_EXPECT_MEMEQ(test, decoded, page, PAGE_SIZE);
++}
++
++static void crystal_sddc_codec_raw_contract_test(struct kunit *test)
++{
++	struct crystal_sddc_codec_test_ctx *ctx = test->priv;
++	unsigned int encoded_len = 2 * PAGE_SIZE;
++	unsigned int decoded_len = PAGE_SIZE;
++	u8 *encoded = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++	u8 *decoded = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	u8 *page = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	int ret;
++
++	KUNIT_ASSERT_NOT_NULL(test, encoded);
++	KUNIT_ASSERT_NOT_NULL(test, decoded);
++	KUNIT_ASSERT_NOT_NULL(test, page);
++	crystal_sddc_fill_prandom(page, PAGE_SIZE, 0x13579bdf);
++
++	ret = crystal_sddc_codec_compress(ctx->codec, page, PAGE_SIZE,
++					  encoded, &encoded_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	if (encoded_len >= PAGE_SIZE) {
++		KUNIT_EXPECT_EQ(test, encoded_len, 2U * PAGE_SIZE);
++		return;
++	}
++
++	ret = crystal_sddc_codec_decompress(ctx->codec, encoded, encoded_len,
++					    decoded, &decoded_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_EXPECT_MEMEQ(test, decoded, page, PAGE_SIZE);
++}
++
++static void crystal_sddc_codec_delta_chain_test(struct kunit *test)
++{
++	struct crystal_sddc_codec_test_ctx *ctx = test->priv;
++	unsigned int ref_encoded_len = 2 * PAGE_SIZE;
++	unsigned int cur_encoded_len = 2 * PAGE_SIZE;
++	unsigned int delta_len = 2 * PAGE_SIZE;
++	unsigned int restored_encoded_len = PAGE_SIZE;
++	unsigned int restored_page_len = PAGE_SIZE;
++	const void *restored_encoded;
++	u8 *ref_encoded = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++	u8 *cur_encoded = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++	u8 *delta = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++	u8 *restored_page = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	u8 *ref_page = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	u8 *cur_page = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	int ret;
++
++	KUNIT_ASSERT_NOT_NULL(test, ref_encoded);
++	KUNIT_ASSERT_NOT_NULL(test, cur_encoded);
++	KUNIT_ASSERT_NOT_NULL(test, delta);
++	KUNIT_ASSERT_NOT_NULL(test, restored_page);
++	KUNIT_ASSERT_NOT_NULL(test, ref_page);
++	KUNIT_ASSERT_NOT_NULL(test, cur_page);
++
++	crystal_sddc_fill_prandom(ref_page, PAGE_SIZE / 2, 0x2468ace1);
++	memcpy(ref_page + PAGE_SIZE / 2, ref_page, PAGE_SIZE / 2);
++	memcpy(cur_page, ref_page, PAGE_SIZE);
++	cur_page[127] ^= 0x55;
++	cur_page[PAGE_SIZE / 2 + 127] ^= 0x55;
++
++	ret = crystal_sddc_codec_compress(ctx->codec, ref_page, PAGE_SIZE,
++					  ref_encoded, &ref_encoded_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_LT(test, ref_encoded_len, (unsigned int)PAGE_SIZE);
++	ret = crystal_sddc_codec_compress(ctx->codec, cur_page, PAGE_SIZE,
++					  cur_encoded, &cur_encoded_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_LT(test, cur_encoded_len, (unsigned int)PAGE_SIZE);
++
++	ret = crystal_sddc_codec_compress_delta(ctx->codec, ref_encoded,
++			ref_encoded_len, cur_encoded, cur_encoded_len, delta,
++			&delta_len, cur_encoded_len - 1);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_LT(test, delta_len, cur_encoded_len);
++
++	ret = crystal_sddc_codec_decompress_delta_borrowed(ctx->codec, delta,
++			delta_len, ref_encoded, ref_encoded_len, &restored_encoded,
++			&restored_encoded_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_NOT_NULL(test, restored_encoded);
++	KUNIT_ASSERT_EQ(test, restored_encoded_len, cur_encoded_len);
++	KUNIT_EXPECT_MEMEQ(test, restored_encoded, cur_encoded, cur_encoded_len);
++
++	ret = crystal_sddc_codec_decompress(ctx->codec, restored_encoded,
++			restored_encoded_len, restored_page, &restored_page_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_EXPECT_MEMEQ(test, restored_page, cur_page, PAGE_SIZE);
++}
++
++static void crystal_sddc_codec_full_window_test(struct kunit *test)
++{
++	struct crystal_sddc_codec_test_ctx *ctx = test->priv;
++	unsigned int delta_len = 2 * PAGE_SIZE;
++	unsigned int restored_len = PAGE_SIZE;
++	u8 *ref = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	u8 *current_data = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	u8 *delta = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++	u8 *restored = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	int ret;
++
++	KUNIT_ASSERT_NOT_NULL(test, ref);
++	KUNIT_ASSERT_NOT_NULL(test, current_data);
++	KUNIT_ASSERT_NOT_NULL(test, delta);
++	KUNIT_ASSERT_NOT_NULL(test, restored);
++	crystal_sddc_fill_prandom(ref, PAGE_SIZE, 0x10203040);
++	memcpy(current_data, ref, PAGE_SIZE);
++	current_data[0] ^= 0xa5;
++	current_data[PAGE_SIZE - 1] ^= 0x5a;
++
++	ret = crystal_sddc_codec_compress_delta(ctx->codec, ref, PAGE_SIZE,
++			current_data, PAGE_SIZE, delta, &delta_len,
++			PAGE_SIZE - 1);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_LT(test, delta_len, (unsigned int)PAGE_SIZE);
++
++	ret = crystal_sddc_codec_decompress_delta(ctx->codec, delta, delta_len,
++			ref, PAGE_SIZE, restored, &restored_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_EQ(test, restored_len, (unsigned int)PAGE_SIZE);
++	KUNIT_EXPECT_MEMEQ(test, restored, current_data, PAGE_SIZE);
++}
++
++static void crystal_sddc_codec_malformed_test(struct kunit *test)
++{
++	struct crystal_sddc_codec_test_ctx *ctx = test->priv;
++	unsigned int encoded_len = 2 * PAGE_SIZE;
++	unsigned int decoded_len = PAGE_SIZE;
++	unsigned int restored_len = PAGE_SIZE;
++	const void *restored = (const void *)1;
++	u8 malformed[4] = { 0 };
++	u8 *encoded = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++	u8 *decoded = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	u8 *page = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
++	int ret;
++
++	KUNIT_ASSERT_NOT_NULL(test, encoded);
++	KUNIT_ASSERT_NOT_NULL(test, decoded);
++	KUNIT_ASSERT_NOT_NULL(test, page);
++	memset(page, 0x6b, PAGE_SIZE);
++	ret = crystal_sddc_codec_compress(ctx->codec, page, PAGE_SIZE,
++					  encoded, &encoded_len);
++	KUNIT_ASSERT_EQ(test, ret, 0);
++	KUNIT_ASSERT_LT(test, 1U, encoded_len);
++	ret = crystal_sddc_codec_decompress(ctx->codec, encoded,
++			encoded_len - 1, decoded, &decoded_len);
++	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
++
++	decoded_len = PAGE_SIZE;
++	ret = crystal_sddc_codec_decompress(ctx->codec, malformed,
++			sizeof(malformed), decoded, &decoded_len);
++	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
++
++	ret = crystal_sddc_codec_decompress_delta_borrowed(ctx->codec,
++			malformed, sizeof(malformed), page, PAGE_SIZE, &restored,
++			&restored_len);
++	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
++	KUNIT_EXPECT_NULL(test, restored);
++}
++
++static void crystal_sddc_codec_delta_output_bounds_test(struct kunit *test)
++{
++	u8 *state = kunit_kmalloc(test,
++			crystal_lz4kd_encode_state_bytes_min(), GFP_KERNEL);
++	u8 *window = kunit_kmalloc(test, 2 * PAGE_SIZE, GFP_KERNEL);
++	u8 output[16];
++	unsigned int out_size;
++	int ret;
++
++	KUNIT_ASSERT_NOT_NULL(test, state);
++	KUNIT_ASSERT_NOT_NULL(test, window);
++	memset(window, 0x5a, 2 * PAGE_SIZE);
++
++	for (out_size = 0; out_size < ARRAY_SIZE(output); out_size++) {
++		unsigned int i;
++
++		memset(output, 0xa5, sizeof(output));
++		ret = crystal_lz4kd_encode_delta(state, window,
++				window + PAGE_SIZE, output, PAGE_SIZE, out_size,
++				out_size);
++		KUNIT_EXPECT_LE(test, ret, 0);
++		for (i = out_size; i < ARRAY_SIZE(output); i++)
++			KUNIT_EXPECT_EQ(test, output[i], (u8)0xa5);
++	}
++}
++
++static struct kunit_case crystal_sddc_codec_test_cases[] = {
++	KUNIT_CASE(crystal_sddc_codec_roundtrip_test),
++	KUNIT_CASE(crystal_sddc_codec_raw_contract_test),
++	KUNIT_CASE(crystal_sddc_codec_delta_chain_test),
++	KUNIT_CASE(crystal_sddc_codec_full_window_test),
++	KUNIT_CASE(crystal_sddc_codec_malformed_test),
++	KUNIT_CASE(crystal_sddc_codec_delta_output_bounds_test),
++	{}
++};
++
++static struct kunit_suite crystal_sddc_codec_test_suite = {
++	.name = "crystal-sddc-codec",
++	.init = crystal_sddc_codec_test_init,
++	.exit = crystal_sddc_codec_test_exit,
++	.test_cases = crystal_sddc_codec_test_cases,
++};
++
++kunit_test_suite(crystal_sddc_codec_test_suite);
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd.h b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd.h
+new file mode 100644
+index 000000000000..a6eb9e23a213
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd.h
+@@ -0,0 +1,250 @@
++// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#ifndef _LZ4KD_H
++#define _LZ4KD_H
++
++/* file lz4kd.h
++  This file contains the platform-independent API of LZ-class
++  lossless codecs (compressors/decompressors) with complete
++  in-place documentation.  The documentation is formatted
++  in accordance with DOXYGEN mark-up format.  So, one can
++  generate proper documentation, e.g. in HTML format, using DOXYGEN.
++
++  Currently, LZ-class codecs, documented here, implement following
++  algorithms for lossless data compression/decompression:
++  \li "LZ" proprietary codec competing with LZ4 - lz4kd_encode(),
++  lz4kd_encode_delta(), lz4kd_decode(), lz4kd_decode_delta()
++
++  The LZ compressors accept any data as input and compress it
++  without loss to a smaller size if possible.
++  Compressed data produced by lz4kd_encode() is decoded by lz4kd_decode();
++  delta data produced by lz4kd_encode_delta() requires the reference-aware
++  lz4kd_decode_delta() API documented below.\n
++  */
++
++/*
++  lz4kd_status defines simple set of status values returned by APIs
++ */
++typedef enum {
++	LZ4K_STATUS_INCOMPRESSIBLE =  0, /* !< Return when data is incompressible */
++	LZ4K_STATUS_FAILED         = -1, /* !< Return on general failure */
++	LZ4K_STATUS_READ_ERROR =     -2, /* !< Return when data reading failed */
++	LZ4K_STATUS_WRITE_ERROR =    -3  /* !< Return when data writing failed */
++} lz4kd_status;
++
++/*
++  lz4kd_encode_state_bytes_min() returns number of bytes for state parameter,
++  supplied to lz4kd_encode(), lz4kd_encode_delta().
++  So, state should occupy at least lz4kd_encode_state_bytes_min() for mentioned
++  functions to work correctly.
++ */
++unsigned crystal_lz4kd_encode_state_bytes_min(void);
++
++/*
++  lz4kd_encode() encodes/compresses one input buffer at *in, places
++  result of encoding into one output buffer at *out if encoded data
++  size fits specified values of out_max and out_limit.
++  It returs size of encoded data in case of success or value<=0 otherwise.
++  The result of successful encoding is in proprietary format, that
++  is the encoded data can be decoded only by lz4kd_decode().
++
++  \return
++    \li positive value\n
++      if encoding was successful. The value returned is the size of encoded
++      (compressed) data always <=out_max.
++    \li non-positive value\n
++      if in==0||in_max==0||out==0||out_max==0 or
++      if out_max is less than needed for encoded (compressed) data.
++    \li 0 value\n
++      if encoded data size >= out_limit
++
++  \param[in] state
++    !=0, pointer to state buffer used internally by the function.  Size of
++    state in bytes should be at least lz4kd_encode_state_bytes_min().  The content
++    of state buffer will be changed during encoding.
++
++  \param[in] in
++    !=0, pointer to the input buffer to encode (compress).  The content of
++    the input buffer does not change during encoding.
++
++  \param[in] out
++    !=0, pointer to the output buffer where to place result of encoding
++    (compression).
++    If encoding is unsuccessful, e.g. out_max or out_limit are less than
++    needed for encoded data then content of out buffer may be arbitrary.
++
++  \param[in] in_max
++    !=0, size in bytes of the input buffer at *in
++
++  \param[in] out_max
++    !=0, size in bytes of the output buffer at *out
++
++  \param[in] out_limit
++    encoded data size soft limit in bytes. Due to performance reasons it is
++    not guaranteed that
++    lz4kd_encode will always detect that resulting encoded data size is
++    bigger than out_limit.
++    Hovewer, when reaching out_limit is detected, lz4kd_encode() returns
++    earlier and spares CPU cycles.  Caller code should recheck result
++    returned by lz4kd_encode() (value greater than 0) if it is really
++    less or equal than out_limit.
++    out_limit is ignored if it is equal to 0.
++ */
++int crystal_lz4kd_encode(
++	void *const state,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit);
++
++/*
++  lz4kd_encode_delta() encodes (compresses) data from one input buffer
++  using one reference buffer as dictionary and places the result of
++  compression into one output buffer.
++  The result of successful compression is in proprietary format, so
++  that compressed data can be decompressed only by lz4kd_decode_delta().
++  Reference/dictionary buffer and input buffer should be contiguous in
++  memory.
++
++  \return
++    \li positive value\n
++      if encoding was successful. The value returned is the size of encoded
++      (compressed) data.
++    \li non-positive value\n
++      if state==0||in0==0||in==0||in_max==0||out==0||out_max==0 or
++      if out_max is less than needed for encoded (compressed) data.
++
++  \param[in] state
++    !=0, pointer to state buffer used internally by the function.  Size of
++    state in bytes should be at least lz4kd_encode_state_bytes_min().
++    The content of state buffer is zeroed at the beginning of
++    lz4kd_encode_delta().
++    The content of state will be changed during encoding.
++
++  \param[in] in0
++    !=0, pointer to the reference/dictionary input buffer that was used as
++    input to preceding call of lz4kd_encode().
++    The content of the reference/dictionary input buffer does not change
++    during encoding.
++
++  \param[in] in
++    !=0, pointer to the input buffer to encode (compress).  The input buffer
++    is compressed using content of the reference/dictionary input buffer at
++    in0. The content of the input buffer does not change during encoding.
++    The two buffers - at *in0 and at *in - should be contiguous in memory.
++    That is, the last byte of buffer at *in0 is located exactly before byte
++    at *in.
++
++  \param[in] out
++    !=0, pointer to the output buffer where to place result of encoding
++    (compression). If compression is unsuccessful then content of out
++    buffer may be arbitrary.
++
++  \param[in] in_max
++    !=0, size in bytes of the input buffer at *in
++
++  \param[in] out_max
++    !=0, size in bytes of the output buffer at *out.
++ */
++int crystal_lz4kd_encode_delta(
++	void *const state,
++	const void *const in0,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit);
++
++/*
++  lz4kd_decode() decodes (decompresses) data from one input buffer and places
++  the result of decompression into one output buffer.  The encoded data in input
++  buffer should be in proprietary format produced by lz4kd_encode().
++
++  \return
++    \li positive value\n
++      if decoding was successful. The value returned is the size of decoded
++      (decompressed) data.
++    \li non-positive value\n
++      if in==0||in_max==0||out==0||out_max==0 or
++      if out_max is less than needed for decoded (decompressed) data or
++      if input encoded data format is corrupted.
++
++  \param[in] in
++    !=0, pointer to the input buffer to decode (decompress).  The content of
++    the input buffer does not change during decoding.
++
++  \param[in] out
++    !=0, pointer to the output buffer where to place result of decoding
++    (decompression). If decompression is unsuccessful then content of out
++    buffer may be arbitrary.
++
++  \param[in] in_max
++    !=0, size in bytes of the input buffer at in
++
++  \param[in] out_max
++    !=0, size in bytes of the output buffer at out
++ */
++int crystal_lz4kd_decode(
++	const void *const in,
++	void *const out,
++	unsigned in_max,
++	unsigned out_max);
++
++/*
++  lz4kd_decode_delta() decodes (decompresses) data from one input buffer
++  and places the result of decompression into one output buffer.  The
++  compressed data in input buffer should be in format, produced by
++  lz4kd_encode_delta().
++
++  Example sequence of calls for lz4kd_decode and lz4kd_decode_delta:
++//dictionary (1st) block
++    int result0=lz4kd_decode(in0, out0, in_max0, out_max0);
++//delta (2nd) block
++    int result1=lz4kd_decode_delta(in, out0, out, in_max, out_max);
++
++  \return
++    \li positive value\n
++      if decoding was successful. The value returned is the size of decoded
++      (decompressed) data.
++    \li non-positive value\n
++      if in==0||in_max==0||out==0||out_max==0 or
++      if out_max is less than needed for decoded (decompressed) data or
++      if input data format is corrupted.
++
++  \param[in] in
++    !=0, pointer to the input buffer to decode (decompress).  The content of
++    the input buffer does not change during decoding.
++
++  \param[in] out0
++    !=0, pointer to the dictionary input buffer that was used as in0 input to
++    lz4kd_encode_delta().  The content
++    of the dictionary input buffer does not change during decoding.
++
++  \param[in] out
++    !=0, pointer to the output buffer where to place result of decoding
++    (decompression). If decompression is unsuccessful then content of out
++    buffer may be arbitrary.
++    The two buffers - at *out0 and at *out - should be contiguous in memory.
++    That is, the last byte of buffer at *out0 is located exactly before byte
++    at *out.
++
++  \param[in] in_max
++    !=0, size in bytes of the input buffer at *in
++
++  \param[in] out_max
++    !=0, size in bytes of the output buffer at *out
++ */
++int crystal_lz4kd_decode_delta(
++	const void *in,
++	const void *const out0,
++	void *const out,
++	unsigned in_max,
++	unsigned out_max);
++
++
++#endif /* _LZ4KD_H */
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_decode.c b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_decode.c
+new file mode 100644
+index 000000000000..0b5696e1bdf6
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_decode.c
+@@ -0,0 +1,264 @@
++// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#include "lz4kd.h"
++
++#include "lz4kd_private.h" /* types, etc */
++
++static const uint8_t *get_size(
++	uint_fast32_t *size,
++	const uint8_t *in_at,
++	const uint8_t *const in_end)
++{
++	uint_fast32_t u;
++	do {
++		if (unlikely(in_at >= in_end))
++			return NULL;
++		*size += (u = *(const uint8_t*)in_at);
++		++in_at;
++	} while (BYTE_MAX == u);
++	return in_at;
++}
++
++static int end_of_block(
++	const uint_fast32_t nr_bytes_max,
++	const uint_fast32_t r_bytes_max,
++	const uint8_t *const in_at,
++	const uint8_t *const in_end,
++	const uint8_t *const out,
++	const uint8_t *const out_at)
++{
++	if (!nr_bytes_max)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	if (r_bytes_max != REPEAT_MIN)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	if (in_at != in_end)
++		return LZ4K_STATUS_FAILED; /* should be the last one in block */
++	return (int)(out_at - out);
++}
++
++enum {
++	NR_COPY_MIN = 16,
++	R_COPY_MIN = 16,
++	R_COPY_SAFE_2X = (R_COPY_MIN << 1) - 1
++};
++
++static bool out_non_repeat(
++	const uint8_t **in_at,
++	uint8_t **out_at,
++	uint_fast32_t nr_bytes_max,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	size_t in_left;
++	size_t out_left;
++	size_t copy_left;
++	const uint8_t *in_copy_end;
++	uint8_t *out_copy_end;
++
++	in_left = (size_t)(in_end - *in_at);
++	out_left = (size_t)(out_end - *out_at);
++	copy_left = in_left < out_left ? in_left : out_left;
++	if (unlikely(nr_bytes_max > copy_left))
++		return false;
++	in_copy_end = *in_at + nr_bytes_max;
++	out_copy_end = *out_at + nr_bytes_max;
++	if (likely(nr_bytes_max <= NR_COPY_MIN)) {
++		if (likely(copy_left >= NR_COPY_MIN))
++			m_copy(*out_at, *in_at, NR_COPY_MIN);
++		else
++			m_copy(*out_at, *in_at, nr_bytes_max);
++	} else { /* nr_bytes_max>NR_COPY_MIN */
++		if (likely(copy_left - nr_bytes_max >= NR_COPY_MIN)) {
++			m_copy(*out_at, *in_at, NR_COPY_MIN);
++			copy_x_while_lt(*out_at + NR_COPY_MIN,
++					*in_at + NR_COPY_MIN,
++					out_copy_end, NR_COPY_MIN);
++		} else {
++			m_copy(*out_at, *in_at, nr_bytes_max);
++		}
++	} /* if (nr_bytes_max <= NR_COPY_MIN) */
++	*in_at = in_copy_end;
++	*out_at = out_copy_end;
++	return true;
++}
++
++static void out_repeat_overlap(
++	uint_fast32_t offset,
++	uint8_t *out_at,
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end)
++{
++	enum {
++		COPY_MIN = R_COPY_MIN >> 1,
++		OFFSET_LIMIT = COPY_MIN >> 1
++	};
++	m_copy(out_at, out_from, COPY_MIN);
++/* (1 < offset < R_COPY_MIN/2) && out_copy_end + R_COPY_SAFE_2X  <= out_end */
++	out_at += offset;
++	if (offset <= OFFSET_LIMIT)
++		offset <<= 1;
++	do {
++		m_copy(out_at, out_from, COPY_MIN);
++		out_at += offset;
++		if (offset <= OFFSET_LIMIT)
++			offset <<= 1;
++	} while (out_at - out_from < R_COPY_MIN);
++	while_lt_copy_2x_as_x2(out_at, out_from, out_copy_end, R_COPY_MIN);
++}
++
++static void out_repeat_slow(
++	uint_fast32_t r_bytes_max,
++	uint_fast32_t offset,
++	uint8_t *out_at,
++	const uint8_t *out_from,
++	const uint8_t *const out_copy_end,
++	const uint8_t *const out_safe_end)
++{
++	if (offset > 1 && out_copy_end <= out_safe_end) {
++		out_repeat_overlap(offset, out_at, out_from, out_copy_end);
++	} else {
++		if (offset == 1) {
++			m_set(out_at, *out_from, r_bytes_max);
++		} else {
++			do
++				*out_at++ = *out_from++;
++			while (out_at < out_copy_end);
++		}
++	}
++}
++
++static int decode(
++	const uint8_t *in_at,
++	const uint8_t *const out0,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	const uint8_t *const in_tag_end = in_end - TAG_BYTES_MAX;
++	const uint8_t *const out_safe_end =
++		(size_t)(out_end - out) >= R_COPY_SAFE_2X ?
++		out_end - R_COPY_SAFE_2X : out;
++	uint8_t *out_at = out;
++	while (likely(in_at <= in_tag_end)) {
++		const uint_fast32_t utag = read4_at(in_at - 1) >> BYTE_BITS;
++		const uint_fast32_t offset = utag & mask(off_log2);
++		uint_fast32_t nr_bytes_max = utag >> (off_log2 + r_log2),
++			      r_bytes_max = ((utag >> off_log2) & mask(r_log2)) +
++					    REPEAT_MIN;
++		const uint8_t *out_from = NULL;
++		uint8_t *out_copy_end = NULL;
++		in_at += TAG_BYTES_MAX;
++		if (unlikely(nr_bytes_max == mask(nr_log2))) {
++			in_at = get_size(&nr_bytes_max, in_at, in_end);
++			if (unlikely(in_at == NULL))
++				return LZ4K_STATUS_READ_ERROR;
++		}
++		if (!out_non_repeat(&in_at, &out_at, nr_bytes_max, in_end, out_end))
++			return LZ4K_STATUS_FAILED;
++		if (unlikely(r_bytes_max == mask(r_log2) + REPEAT_MIN)) {
++			in_at = get_size(&r_bytes_max, in_at, in_end);
++			if (unlikely(in_at == NULL))
++				return LZ4K_STATUS_READ_ERROR;
++		}
++		if (unlikely(offset == 0))
++			return end_of_block(nr_bytes_max, r_bytes_max, in_at,
++					    in_end, out, out_at);
++		if (unlikely(offset > (uintptr_t)out_at - (uintptr_t)out0 ||
++			     r_bytes_max > (size_t)(out_end - out_at)))
++			return LZ4K_STATUS_FAILED;
++		out_from = out_at - offset;
++		out_copy_end = out_at + r_bytes_max;
++		if (likely(offset >= R_COPY_MIN &&
++			   out_copy_end <= out_safe_end)) {
++			copy_2x_as_x2_while_lt(out_at, out_from, out_copy_end,
++					       R_COPY_MIN);
++		} else if (likely(offset >= (R_COPY_MIN >> 1) &&
++				  out_copy_end <= out_safe_end)) {
++			m_copy(out_at, out_from, R_COPY_MIN);
++			out_at += offset;
++			while_lt_copy_x(out_at, out_from, out_copy_end, R_COPY_MIN);
++		} else {
++			out_repeat_slow(r_bytes_max, offset, out_at, out_from,
++				out_copy_end, out_safe_end);
++		}
++		out_at = out_copy_end;
++	}
++	return in_at == in_end ? (int)(out_at - out) : LZ4K_STATUS_FAILED;
++}
++
++static int decode_pattern_4kb(
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint8_t *const out_end)
++{
++	const uint64_t pattern = read8_at(in);
++	uint8_t *out_at = out;
++
++	while ((size_t)(out_end - out_at) >= sizeof(pattern)) {
++		m_copy(out_at, &pattern, sizeof(pattern));
++		out_at += sizeof(pattern);
++	}
++	return out_at == out_end ? (int)(out_end - out) : LZ4K_STATUS_FAILED;
++}
++
++static int decode_4kb(
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint8_t *const in_end,
++	const uint8_t *const out_end)
++{
++	return decode(in, out, out, in_end, out_end, NR_4KB_LOG2,
++			BLOCK_4KB_LOG2);
++}
++
++int crystal_lz4kd_decode(
++	const void *in,
++	void *const out,
++	unsigned int in_max,
++	unsigned int out_max)
++{
++	const uint8_t *in_end;
++	uint8_t *out_end;
++
++	if (unlikely(!crystal_lz4kd_valid_range(in, in_max, out, out_max,
++			2 + TAG_BYTES_MAX, 2U << BLOCK_4KB_LOG2,
++			1U << BLOCK_4KB_LOG2)))
++		return LZ4K_STATUS_FAILED;
++	in_end = (const uint8_t *)in + in_max;
++	out_end = (uint8_t *)out + out_max;
++	if (unlikely(in_max == PATTERN_BYTES_MAX))
++		return decode_pattern_4kb((const uint8_t*)in, (uint8_t*)out,
++				out_end);
++	return decode_4kb((const uint8_t*)in + 1, (uint8_t*)out, in_end, out_end);
++}
++
++int crystal_lz4kd_decode_delta(
++	const void *in,
++	const void *const out0,
++	void *const out,
++	unsigned int in_max,
++	unsigned int out_max)
++{
++	uintptr_t out0_addr = (uintptr_t)out0;
++	uintptr_t out_addr = (uintptr_t)out;
++
++	if (unlikely(!out0 || out0_addr > out_addr ||
++		     out_addr - out0_addr > (1U << BLOCK_4KB_LOG2)))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(!crystal_lz4kd_valid_range(in, in_max, out, out_max,
++			2 + TAG_BYTES_MAX, 2U << BLOCK_4KB_LOG2,
++			1U << BLOCK_4KB_LOG2)))
++		return LZ4K_STATUS_FAILED;
++
++	return decode((const uint8_t *)in + 1, out0, out,
++			(const uint8_t *)in + in_max,
++			(uint8_t *)out + out_max, NR_8KB_LOG2,
++			BLOCK_8KB_LOG2);
++}
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode.c b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode.c
+new file mode 100644
+index 000000000000..2b899c4472d3
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode.c
+@@ -0,0 +1,431 @@
++// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#include "lz4kd.h"
++
++#include "lz4kd_private.h"
++#include "lz4kd_encode_private.h"
++
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++#include <asm/neon.h>
++#include <asm/simd.h>
++#include "lz4kd_neon.h"
++#endif
++
++enum {
++	HT_LOG2 = 12, /* ==11 #3 max drop in CR */
++	STEP_LOG2 = 5 /* ==3 #2 avg drop in CR */
++};
++
++unsigned crystal_lz4kd_encode_state_bytes_min(void)
++{
++	/* The delta encoder needs a 13-bit hash and offset table. */
++	return 1U << 15;
++}
++
++/* minimum encoded size for non-compressible data */
++inline static uint_fast32_t encoded_bytes_min(
++	uint_fast32_t nr_log2,
++	uint_fast32_t in_max)
++{
++	return in_max < mask(nr_log2) ?
++		TAG_BYTES_MAX + in_max :
++		TAG_BYTES_MAX + size_bytes_count(in_max - mask(nr_log2)) + in_max;
++}
++
++inline static void  update_utag(
++	uint_fast32_t r_bytes_max,
++	uint_fast32_t *utag,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_mask = mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++	*utag |= likely(r_bytes_max - REPEAT_MIN < r_mask) ?
++		 ((r_bytes_max - REPEAT_MIN) << off_log2) : (r_mask << off_log2);
++}
++
++inline static uint8_t *out_size_bytes(uint8_t *out_at, uint_fast32_t u)
++{
++	for (; u >= BYTE_MAX; *out_at++ = (uint8_t)BYTE_MAX, u -= BYTE_MAX);
++	*out_at++ = (uint8_t)u;
++	return out_at;
++}
++
++inline static uint8_t *out_utag_then_bytes_left(
++	uint8_t *out_at,
++	uint_fast32_t utag,
++	uint_fast32_t bytes_left)
++{
++	m_copy(out_at, &utag, TAG_BYTES_MAX);
++	return out_size_bytes(out_at + TAG_BYTES_MAX, bytes_left);
++}
++
++static int out_tail(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const nr0,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t nr_mask = mask(nr_log2);
++	const uint_fast32_t r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	const uint_fast32_t nr_bytes_now = u_32(in_end - nr0);
++	if (encoded_bytes_min(nr_log2, nr_bytes_now) > u_32(out_end - out_at))
++		return LZ4K_STATUS_INCOMPRESSIBLE;
++	if (nr_bytes_now < nr_mask) {
++		/* caller guarantees at least one nr-byte */
++		uint_fast32_t utag = (nr_bytes_now << (off_log2 + r_log2));
++		m_copy(out_at, &utag, TAG_BYTES_MAX);
++		out_at += TAG_BYTES_MAX;
++	} else { /* nr_bytes_now>=nr_mask */
++		uint_fast32_t bytes_left = nr_bytes_now - nr_mask;
++		uint_fast32_t utag = (nr_mask << (off_log2 + r_log2));
++		out_at = out_utag_then_bytes_left(out_at, utag, bytes_left);
++	} /* if (nr_bytes_now<nr_mask) */
++	m_copy(out_at, nr0, nr_bytes_now);
++	return (int)(out_at + nr_bytes_now - out);
++}
++
++inline static int out_tail2(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const r,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	return r == in_end ? (int)(out_at - out) :
++		out_tail(out_at, out_end, out, r, in_end,
++			 nr_log2, off_log2);
++}
++
++int crystal_lz4kd_out_tail(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const nr0,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	return out_tail(out_at, out_end, out, nr0, in_end,
++			nr_log2, off_log2);
++}
++
++static uint8_t *out_non_repeat(
++	uint8_t *out_at,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool exact_copy)
++{
++	const uint_fast32_t nr_bytes_max = u_32(r - nr0);
++	const uint_fast32_t nr_mask = mask(nr_log2),
++		r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
++	if (likely(nr_bytes_max < nr_mask)) {
++		utag |= (nr_bytes_max << (off_log2 + r_log2));
++		m_copy(out_at, &utag, TAG_BYTES_MAX);
++		out_at += TAG_BYTES_MAX;
++	} else { /* nr_bytes_max >= nr_mask */
++		uint_fast32_t bytes_left = nr_bytes_max - nr_mask;
++		utag |= (nr_mask << (off_log2 + r_log2));
++		out_at = out_utag_then_bytes_left(out_at, utag, bytes_left);
++	} /* if (nr_bytes_max<nr_mask) */
++	if (exact_copy)
++		m_copy(out_at, nr0, nr_bytes_max);
++	else
++		copy_x_while_total(out_at, nr0, nr_bytes_max, NR_COPY_MIN);
++	out_at += nr_bytes_max;
++	return out_at;
++}
++
++inline static uint8_t *out_r_bytes_left(
++	uint8_t *out_at,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_mask = mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++	return likely(r_bytes_max - REPEAT_MIN < r_mask) ?
++		out_at : out_size_bytes(out_at, r_bytes_max - REPEAT_MIN - r_mask);
++}
++
++static uint8_t *out_repeat(
++	uint8_t *out_at,
++	uint_fast32_t utag,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2)
++{
++	const uint_fast32_t r_mask = mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++	if (likely(r_bytes_max - REPEAT_MIN < r_mask)) {
++		utag |= ((r_bytes_max - REPEAT_MIN) << off_log2);
++		m_copy(out_at, &utag, TAG_BYTES_MAX);
++		out_at += TAG_BYTES_MAX;
++	} else {
++		uint_fast32_t bytes_left = r_bytes_max - REPEAT_MIN - r_mask;
++		utag |= (r_mask << off_log2);
++		out_at = out_utag_then_bytes_left(out_at, utag, bytes_left);
++	}
++	return out_at; /* SUCCESS: continue compression */
++}
++
++inline static uint8_t *out_tuple(
++	uint8_t *out_at,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool exact_copy)
++{
++	update_utag(r_bytes_max, &utag, nr_log2, off_log2);
++	out_at = out_non_repeat(out_at, utag, nr0, r, nr_log2,
++			off_log2, exact_copy);
++	return out_r_bytes_left(out_at, r_bytes_max, nr_log2, off_log2);
++}
++
++uint8_t *crystal_lz4kd_out_tuple(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out)
++{
++	if (check_out) {
++		const uint_fast32_t nr_bytes_max = u_32(r - nr0);
++		const uint_fast32_t nr_mask = mask(nr_log2);
++		const uint_fast32_t r_mask =
++			mask(TAG_BITS_MAX - (off_log2 + nr_log2));
++		uint_fast32_t encoded_size = TAG_BYTES_MAX + nr_bytes_max;
++
++		if (nr_bytes_max >= nr_mask)
++			encoded_size +=
++				(nr_bytes_max - nr_mask) / BYTE_MAX + 1;
++		if (r_bytes_max - REPEAT_MIN >= r_mask)
++			encoded_size += (r_bytes_max - REPEAT_MIN - r_mask) /
++				BYTE_MAX + 1;
++		if (encoded_size > u_32(out_end - out_at))
++			return NULL;
++	}
++
++	return out_tuple(out_at, utag, nr0, r, r_bytes_max,
++			nr_log2, off_log2, check_out);
++}
++
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++static bool crystal_lz4kd_simd_begin(struct crystal_lz4kd_simd *simd)
++{
++	if (!simd->active) {
++		if (!may_use_simd())
++			return false;
++		kernel_neon_begin();
++		simd->active = true;
++	}
++	return true;
++}
++#endif
++
++void crystal_lz4kd_simd_finish(struct crystal_lz4kd_simd *simd)
++{
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++	if (simd->active) {
++		kernel_neon_end();
++		simd->active = false;
++	}
++#else
++	(void)simd;
++#endif
++}
++
++static const uint8_t *repeat_end(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const in_end_safe,
++	const uint8_t *const in_end,
++	struct crystal_lz4kd_simd *simd)
++{
++	unsigned int warmup = 128 / sizeof(uint64_t);
++
++	(void)simd;
++	q += REPEAT_MIN;
++	r += REPEAT_MIN;
++	/* caller guarantees r+12<=in_end */
++	do {
++		const uint64_t x = read8_at(q) ^ read8_at(r);
++		if (x) {
++			const uint16_t ctz = (uint16_t)__builtin_ctzl(x);
++			return r + (ctz >> BYTE_BITS_LOG2);
++		}
++		/* some bytes differ: count of trailing 0-bits/bytes */
++		q += sizeof(uint64_t);
++		r += sizeof(uint64_t);
++	} while (--warmup && likely(r <= in_end_safe));
++
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++	if (!warmup && in_end - r >= 128 &&
++	    crystal_lz4kd_simd_begin(simd))
++		return crystal_lz4kd_repeat_end_neon(q, r, in_end);
++#endif
++
++	while (likely(r <= in_end_safe)) {
++		const u64 x = read8_at(q) ^ read8_at(r);
++
++		if (x)
++			return r + (__builtin_ctzl(x) >> BYTE_BITS_LOG2);
++		q += sizeof(uint64_t);
++		r += sizeof(uint64_t);
++	}
++	while (r < in_end) {
++		if (*q != *r) return r;
++		++q;
++		++r;
++	}
++	return r;
++}
++
++const uint8_t *crystal_lz4kd_repeat_end(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const in_end_safe,
++	const uint8_t *const in_end,
++	struct crystal_lz4kd_simd *simd)
++{
++	return repeat_end(q, r, in_end_safe, in_end, simd);
++}
++
++/* CR increase order: +STEP, have OFFSETS, use _5b(most impact) */
++/* *_6b to compete with LZ4 */
++inline static uint_fast32_t hash(const uint8_t *r)
++{
++	return hash64_5b(r, HT_LOG2);
++}
++
++/*
++ * Proof that 'r' increments are safe-NO pointer overflows are possible:
++ *
++ * While using STEP_LOG2=5, step_start=1<<STEP_LOG2 == 32 we increment s
++ * 32 times by 1, 32 times by 2, 32 times by 3, and so on:
++ * 32*1+32*2+32*3+...+32*31 == 32*SUM(1..31) == 32*((1+31)*15+16).
++ * So, we can safely increment s by at most 31 for input block size <=
++ * 1<<13 < 15872.
++ *
++ * More precisely, STEP_LIMIT == x for any input block  calculated as follows:
++ * 1<<off_log2 >= (1<<STEP_LOG2)*((x+1)(x-1)/2+x/2) ==>
++ * 1<<(off_log2-STEP_LOG2+1) >= x^2+x-1 ==>
++ * x^2+x-1-1<<(off_log2-STEP_LOG2+1) == 0, which is solved by standard
++ * method.
++ * To avoid overhead here conservative approximate value of x is calculated
++ * as average of two nearest square roots, see STEP_LIMIT above.
++ */
++
++static int encode_any(
++	uint16_t *const ht,
++	const uint8_t *const in0,
++	const uint8_t *const in_end,
++	uint8_t *const out,
++	uint8_t *const out_end,
++	struct crystal_lz4kd_simd *simd)
++{
++	enum {
++		NR_LOG2 = NR_4KB_LOG2,
++		OFF_LOG2 = BLOCK_4KB_LOG2
++	};
++	const uint8_t *const in_end_safe = in_end - NR_COPY_MIN;
++	const uint8_t *r = in0;
++	const uint8_t *nr0 = r++;
++	uint8_t *out_at = out + 1; /* +1 for header */
++	for (; ; nr0 = r) {
++		const uint8_t *q = NULL;
++		uint_fast32_t step = 1 << STEP_LOG2;
++		uint_fast32_t utag = 0;
++		const uint8_t *r_end = NULL;
++		uint_fast32_t r_bytes_max = 0;
++		while (true) {
++			if (equal4(q = hashed(in0, ht, hash(r), r), r))
++				break;
++			++r;
++			if (equal4(q = hashed(in0, ht, hash(r), r), r))
++				break;
++			if (unlikely((r += (++step >> STEP_LOG2)) > in_end_safe))
++				return out_tail(out_at, out_end, out, nr0, in_end,
++						NR_LOG2, OFF_LOG2);
++		}
++		utag = u_32(r - q);
++		r_end = repeat_end(q, r, in_end_safe, in_end, simd);
++		r_bytes_max = u_32(r_end - r);
++		if (unlikely(nr0 == r))
++			out_at = out_repeat(out_at, utag, r_bytes_max,
++					    NR_LOG2, OFF_LOG2);
++		else
++			out_at = out_tuple(out_at, utag, nr0, r,
++					r_bytes_max, NR_LOG2, OFF_LOG2, false);
++		if (unlikely((r += r_bytes_max) > in_end_safe))
++			return out_tail2(out_at, out_end, out, r, in_end,
++					 NR_LOG2, OFF_LOG2);
++		ht[hash(r - 1)] = (uint16_t)(r - 1 - in0);
++	}
++}
++
++static int crystal_lz4kd_encode_fast(
++	void *const state,
++	const uint8_t *const in,
++	uint8_t *const out,
++	const uint_fast32_t in_max,
++	const uint_fast32_t out_max)
++{
++	struct crystal_lz4kd_simd simd = { };
++	int ret;
++
++	ret = encode_any((uint16_t *)state, in, in + in_max, out,
++			 out + out_max, &simd);
++	crystal_lz4kd_simd_finish(&simd);
++	return ret;
++}
++
++int crystal_lz4kd_encode(
++	void *const state,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit)
++{
++	const uint64_t io_min = min_u64(in_max, out_max);
++	const uint64_t gain_max = max_u64(GAIN_BYTES_MAX, (io_min >> GAIN_BYTES_LOG2));
++	uintptr_t state_end;
++
++	if (unlikely(state == NULL))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(check_add_overflow((uintptr_t)state,
++			1U << (HT_LOG2 + 1), &state_end)))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(!crystal_lz4kd_valid_range(in, in_max, out, out_max,
++			NR_COPY_MIN, 1U << BLOCK_4KB_LOG2,
++			~0U)))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(out_max <= gain_max))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(!out_limit || out_limit > io_min))
++		out_limit = (unsigned)io_min;
++	m_set(state, 0, 1U << (HT_LOG2 + 1));
++	*((uint8_t*)out) = 0; /* lz4kd header */
++	if (unlikely(nr_encoded_bytes_max(in_max, NR_4KB_LOG2) > out_max))
++		return 0;
++	return crystal_lz4kd_encode_fast(state, (const uint8_t*)in,
++			(uint8_t*)out,
++			in_max, out_limit);
++}
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode_delta.c b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode_delta.c
+new file mode 100644
+index 000000000000..febff71b44d1
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode_delta.c
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#include "lz4kd.h"
++
++#include "lz4kd_private.h"
++#include "lz4kd_encode_private.h"
++
++enum {
++	HT_LOG2 = 13,
++	OFF_LOG2 = 13 /* 13 for 8KB */
++};
++
++static unsigned ht_bytes_max(void)
++{
++	return (1 << HT_LOG2) * sizeof(uint16_t);
++}
++
++inline static uint_fast32_t hashv(const uint64_t v, uint32_t shift)
++{
++	return hash32v(v, shift);
++}
++
++inline static uint_fast32_t hash(const uint8_t *r, uint32_t shift)
++{
++	return hashv(read8_at(r), shift);
++}
++
++static void fill_ht_offsets_s(
++	const uint_fast32_t off0,
++	uint16_t *const ht,
++	uint16_t *const past_offset,
++	uint64_t s)
++{
++	static const uint_fast32_t off1 = 1;
++	static const uint_fast32_t off2 = 2;
++	static const uint_fast32_t off3 = 3;
++	uint_fast32_t h0 = hashv(s,                       HT_LOG2);
++	uint_fast32_t h1 = hashv(s >> (off1 * BYTE_BITS), HT_LOG2);
++	uint_fast32_t h2 = hashv(s >> (off2 * BYTE_BITS), HT_LOG2);
++	uint_fast32_t h3 = hashv(s >> (off3 * BYTE_BITS), HT_LOG2);
++	past_offset[off0 + 0] = ht[h0];
++	ht[h0] = (uint16_t)(off0 + 0);
++	past_offset[off0 + off1] = ht[h1];
++	ht[h1] = (uint16_t)(off0 + off1);
++	past_offset[off0 + off2] = ht[h2];
++	ht[h2] = (uint16_t)(off0 + off2);
++	past_offset[off0 + off3] = ht[h3];
++	ht[h3] = (uint16_t)(off0 + off3);
++}
++
++static void update_hash_table(
++	uint16_t *const ht,
++	const uint8_t *const in1,
++	const uint8_t *const in_end)
++{
++	static const uint64_t read_bytes = 8;
++	uint64_t a = 0;
++	const uint8_t *const in0 = in1 - 1;
++	const uint8_t *r = in1;
++	uint16_t *const past_offset = ht + (1 << HT_LOG2);
++	m_set(ht, 0, ht_bytes_max());
++	past_offset[0] = 0; /* stopper in encode_any2() */
++	while (likely(r + read_bytes <= in_end)) {
++		a = read8_at(r);
++		fill_ht_offsets_s((uint16_t)(r - in0), ht, past_offset, a);
++		r += REPEAT_MIN;
++	}
++	for (; likely(r < in_end); ++r) { /* here in_end=start of the ref block */
++		uint_fast32_t off0 = (uint16_t)(r - in0);
++		uint_fast32_t h = hash(r, HT_LOG2);
++		past_offset[off0] = ht[h];
++		ht[h] = (uint16_t)(off0);
++	}
++}
++
++static void hash_repeat_tail(
++	uint16_t *const ht,
++	uint16_t *const past_offset,
++	const uint8_t *const in0,
++	const uint8_t *const r)
++{
++	const uint8_t *s = r - 1 - 1 - 1;
++	uint_fast32_t h = hash(s, HT_LOG2);
++	past_offset[s - in0] = ht[h];
++	ht[h] = (uint16_t)(s - in0);
++	++s;
++	h = hash(s, HT_LOG2);
++	past_offset[s - in0] = ht[h];
++	ht[h] = (uint16_t)(s - in0);
++	++s;
++	h = hash(s, HT_LOG2);
++	past_offset[s - in0] = ht[h];
++	ht[h] = (uint16_t)(s - in0);
++}
++
++enum {
++	STEP_LOG2 = 5, /* increase for better CR */
++	Q_MAX = 4, /* 2 for "dump" benchmark: increase for better CR */
++	MATCH_MAX = 160
++};
++
++static int encode_any2(
++	uint16_t *const ht,
++	const uint8_t *const in1,
++	const uint8_t *const in,
++	const uint8_t *const in_end,
++	uint8_t *const out,
++	uint8_t *const out_end, /* ==out_limit for !check_out */
++	const uint_fast32_t nr_log2,
++	const bool check_out,
++	struct crystal_lz4kd_simd *simd)
++{
++	uint8_t *out_at = out + 1; /* +1 for header */
++	const uint8_t *const in_end_safe = in_end - NR_COPY_MIN;
++	const uint8_t *const in0 = in1 - 1;
++	const uint8_t *r = in;
++	const uint8_t *nr0 = in;
++	uint_fast32_t r_bytes_max = 0;
++	uint16_t *const past_offset = ht + (1 << HT_LOG2);
++	update_hash_table(ht, in1, in1 + (in - in1));
++	while (true) {
++		uint_fast32_t off0 = 0;
++		uint_fast32_t utag = 0;
++		const uint8_t *q = NULL;
++		const uint8_t *r_end = NULL;
++		const uint8_t *s = r;
++		uint_fast32_t step = 1 << STEP_LOG2;
++		while (true) {
++			uint64_t sv = read8_at(s);
++			uint_fast32_t h = hashv(sv, HT_LOG2);
++			off0 = past_offset[s - in0] = ht[h];
++			ht[h] = (uint16_t)(s - in0);
++			for (; off0 && !equal4pv((q = in0 + off0), sv); off0 = past_offset[off0]);
++			if (off0 != 0)
++				break; /* repeat found */
++			if (unlikely((s += (++step >> STEP_LOG2)) > in_end_safe))
++				return crystal_lz4kd_out_tail(out_at, out_end, out, nr0,
++					 in_end, nr_log2, OFF_LOG2);
++		} /* for */
++		utag = (uint_fast32_t)(s - q);
++		r_end = crystal_lz4kd_repeat_end(q, s, in_end_safe, in_end, simd);
++		r_bytes_max = (uint_fast32_t)(r_end - (r = repeat_start(q, s, nr0, in1)));
++		if (s + r_bytes_max >= in_end) /* see the bottom of while() below */
++			goto REPEAT_DONE; /* match_max(q, s, r_bytes_max + 1) below */
++		step = Q_MAX - 1;
++		while ((off0 = past_offset[off0]) && (q >= in || step > 0)) {
++			const uint8_t *r_start = NULL;
++			--step;
++			if (!match_max((q = in0 + off0), s, r_bytes_max + 1))
++				continue;
++			r_end = crystal_lz4kd_repeat_end(q, s, in_end_safe,
++						   in_end, simd);
++			r_start = repeat_start(q, s, nr0, in1);
++			if (r_bytes_max > (uint_fast32_t)(r_end - r_start))
++				continue;
++			r_bytes_max = (uint_fast32_t)(r_end - r_start);
++			r = r_start;
++			utag = (uint_fast32_t)(s - q);
++			if (s + r_bytes_max >= in_end ||
++			    (q < in && r_bytes_max >= MATCH_MAX))
++				goto REPEAT_DONE;
++		}
++REPEAT_DONE:
++		out_at = crystal_lz4kd_out_tuple(out_at, out_end, utag, nr0, r,
++				r_bytes_max, nr_log2, OFF_LOG2, check_out);
++		if (unlikely(check_out && out_at == NULL))
++			return LZ4K_STATUS_WRITE_ERROR;
++		if (unlikely((r += r_bytes_max) > in_end_safe))
++			return r == in_end ? (int)(out_at - out) :
++				crystal_lz4kd_out_tail(out_at, out_end, out, r,
++					in_end,
++					nr_log2, OFF_LOG2);
++		hash_repeat_tail(ht, past_offset, in0, r);
++		nr0 = r;
++	} /* for */
++}
++
++int crystal_lz4kd_encode_delta(
++	void *const state,
++	const void *const in0,
++	const void *const in,
++	void *out,
++	unsigned in_max,
++	unsigned out_max,
++	unsigned out_limit)
++{
++	const unsigned io_min = in_max < out_max ? in_max : out_max;
++	struct crystal_lz4kd_simd simd = { };
++	uintptr_t in0_addr = (uintptr_t)in0;
++	uintptr_t in_addr = (uintptr_t)in;
++	uintptr_t state_end;
++	int ret;
++
++	if (unlikely(state == NULL))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(check_add_overflow((uintptr_t)state,
++			crystal_lz4kd_encode_state_bytes_min(), &state_end)))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(!crystal_lz4kd_valid_range(in, in_max, out, out_max,
++			NR_COPY_MIN, 1U << BLOCK_4KB_LOG2,
++			~0U)))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(!in0 || in0_addr >= in_addr))
++		return LZ4K_STATUS_FAILED;
++	if (unlikely(in_addr - in0_addr >
++		     (1U << BLOCK_8KB_LOG2) - in_max))
++		return LZ4K_STATUS_FAILED;
++	if (!out_limit || out_limit > io_min)
++		out_limit = io_min;
++	*((uint8_t*)out) = 0; /* header */
++	if (unlikely(nr_encoded_bytes_max(in_max, NR_8KB_LOG2) > out_max))
++		ret = encode_any2(state, in0, in, (const u8 *)in + in_max,
++			out, (u8 *)out + out_max, NR_8KB_LOG2, true, &simd);
++	else
++		ret = encode_any2(state, in0, in, (const u8 *)in + in_max,
++			out, (u8 *)out + out_limit, NR_8KB_LOG2, false, &simd);
++	crystal_lz4kd_simd_finish(&simd);
++	return ret;
++}
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode_private.h b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode_private.h
+new file mode 100644
+index 000000000000..0f3af025af2f
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_encode_private.h
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#ifndef _LZ4KD_ENCODE_PRIVATE_H
++#define _LZ4KD_ENCODE_PRIVATE_H
++
++#include "lz4kd_private.h"
++
++enum {
++	GAIN_BYTES_LOG2 = 6,
++	GAIN_BYTES_MAX = 1 << GAIN_BYTES_LOG2,
++	NR_COPY_LOG2 = 4,
++	NR_COPY_MIN = 1 << NR_COPY_LOG2
++};
++
++struct crystal_lz4kd_simd {
++	bool active;
++};
++
++inline static uint32_t u_32(int64_t i)
++{
++	return (uint32_t)i;
++}
++
++/*
++ * Compressed data format (where {} means 0 or more occurrences, [] means
++ * optional)
++ * <24bits tag: (off_log2 rOffset| r_log2 rSize|nr_log2 nrSize)>
++ * {<nrSize byte>}[<nr bytes>]{<rSize byte>}
++ * <rSize byte> and <nrSize byte> sequences are terminated by byte != 255
++ *
++ * <nrSize bytes for whole block>+<1 terminating 0 byte>
++ */
++inline static uint_fast32_t size_bytes_count(uint_fast32_t u)
++{
++	return ((u + BYTE_MAX) >> BYTE_BITS) + 1; /* (u + BYTE_MAX - 1) / BYTE_MAX; */
++}
++
++/* maximum encoded size for non-compressible data if "fast" encoder is used */
++inline static uint_fast32_t nr_encoded_bytes_max(
++	uint_fast32_t nr_max,
++	uint_fast32_t nr_log2)
++{
++	uint_fast32_t r = 1 + TAG_BYTES_MAX + (uint32_t)round_up_to_log2(nr_max, NR_COPY_LOG2);
++	return nr_max < mask(nr_log2) ? r : r + size_bytes_count(nr_max - mask(nr_log2));
++}
++
++inline static const uint8_t *hashed(
++	const uint8_t *const in0,
++	uint16_t *const ht,
++	uint_fast32_t h,
++	const uint8_t *r)
++{
++	const uint8_t *q = in0 + ht[h];
++	ht[h] = (uint16_t)(r - in0);
++	return q;
++}
++
++inline static const uint8_t *repeat_start(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const nr0,
++	const uint8_t *const in0)
++{
++	for (; r > nr0 && likely(q > in0) && unlikely(q[-1] == r[-1]); --q, --r);
++	return r;
++}
++
++static inline bool match_max(
++		const uint8_t *q,
++		const uint8_t *s,
++		const uint_fast32_t r_max)
++{
++	return equal4(q + r_max - REPEAT_MIN, s + r_max - REPEAT_MIN) &&
++		equal4(q, s);
++}
++
++int crystal_lz4kd_out_tail(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	const uint8_t *const out,
++	const uint8_t *const nr0,
++	const uint8_t *const in_end,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2);
++
++uint8_t *crystal_lz4kd_out_tuple(
++	uint8_t *out_at,
++	uint8_t *const out_end,
++	uint_fast32_t utag,
++	const uint8_t *const nr0,
++	const uint8_t *const r,
++	uint_fast32_t r_bytes_max,
++	const uint_fast32_t nr_log2,
++	const uint_fast32_t off_log2,
++	bool check_out);
++
++const uint8_t *crystal_lz4kd_repeat_end(
++	const uint8_t *q,
++	const uint8_t *r,
++	const uint8_t *const in_end_safe,
++	const uint8_t *const in_end,
++	struct crystal_lz4kd_simd *simd);
++
++void crystal_lz4kd_simd_finish(struct crystal_lz4kd_simd *simd);
++
++#endif /* _LZ4KD_ENCODE_PRIVATE_H */
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_neon.c b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_neon.c
+new file mode 100644
+index 000000000000..43f56e9a2fd6
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_neon.c
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
++
++#include <asm/neon-intrinsics.h>
++
++#include "lz4kd_neon.h"
++
++static inline u64 crystal_lz4kd_read64(const void *src)
++{
++	u64 value;
++
++	__builtin_memcpy(&value, src, sizeof(value));
++	return value;
++}
++
++noinline const u8 *crystal_lz4kd_repeat_end_neon(const u8 *q,
++		const u8 *r, const u8 *end)
++{
++	while (end - r >= 64) {
++		uint8x16_t d0 = veorq_u8(vld1q_u8(q), vld1q_u8(r));
++		uint8x16_t d1 = veorq_u8(vld1q_u8(q + 16),
++				vld1q_u8(r + 16));
++		uint8x16_t d2 = veorq_u8(vld1q_u8(q + 32),
++				vld1q_u8(r + 32));
++		uint8x16_t d3 = veorq_u8(vld1q_u8(q + 48),
++				vld1q_u8(r + 48));
++		uint8x16_t diff = vorrq_u8(vorrq_u8(d0, d1),
++				vorrq_u8(d2, d3));
++
++		if (vmaxvq_u8(diff))
++			break;
++		q += 64;
++		r += 64;
++	}
++
++	while (end - r >= 8) {
++		u64 diff = crystal_lz4kd_read64(q) ^
++				crystal_lz4kd_read64(r);
++
++		if (diff)
++			return r + (__builtin_ctzll(diff) >> 3);
++		q += sizeof(u64);
++		r += sizeof(u64);
++	}
++	while (r < end && *q == *r) {
++		q++;
++		r++;
++	}
++	return r;
++}
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_neon.h b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_neon.h
+new file mode 100644
+index 000000000000..760ac5ca8a13
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_neon.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0 */
++
++#ifndef _LZ4KD_NEON_H
++#define _LZ4KD_NEON_H
++
++#include <linux/types.h>
++
++const u8 *crystal_lz4kd_repeat_end_neon(const u8 *q, const u8 *r,
++					const u8 *end);
++
++#endif /* _LZ4KD_NEON_H */
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_private.h b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_private.h
+new file mode 100644
+index 000000000000..4c47269a3ebe
+--- /dev/null
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/lz4kd/lz4kd_private.h
+@@ -0,0 +1,188 @@
++// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2022. All rights reserved.
++ * Description: LZ4K compression algorithm with delta compression
++ */
++
++#ifndef _LZ4KD_PRIVATE_H
++#define _LZ4KD_PRIVATE_H
++
++#include "lz4kd.h"
++#include <linux/overflow.h>
++#include <linux/stddef.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++typedef uint64_t uint_fast32_t;
++
++static inline bool crystal_lz4kd_valid_range(
++	const void *in, size_t in_max, const void *out, size_t out_max,
++	size_t min_in, size_t max_in, size_t max_out)
++{
++	uintptr_t in_end;
++	uintptr_t out_end;
++
++	if (!in || !out || in_max < min_in || in_max > max_in ||
++	    !out_max || out_max > max_out)
++		return false;
++
++	if (check_add_overflow((uintptr_t)in, in_max, &in_end) ||
++	    check_add_overflow((uintptr_t)out, out_max, &out_end))
++		return false;
++
++	return in_end > (uintptr_t)in && out_end > (uintptr_t)out;
++}
++
++enum {
++	BYTE_BITS = 8UL,
++	WORD_BITS = 32U,
++	DWORD_BITS = 64UL,
++	BYTE_BITS_LOG2 = 3,
++	BYTE_MAX = 255U,
++	REPEAT_MIN = 4,
++	TAG_BYTES_MAX = 3,
++	TAG_BITS_MAX  = TAG_BYTES_MAX * 8,
++	BLOCK_4KB_LOG2  = 12,
++	BLOCK_8KB_LOG2  = 13,
++	NR_8KB_LOG2 = 5, /* for encoded_bytes_max */
++	NR_4KB_LOG2 = 6,
++	PATTERN_BYTES_MAX = 8 /* 1 bytes for header, 8 bytes for pattern */
++};
++
++inline static uint32_t mask(uint_fast32_t log2)
++{
++	return (1U << log2) - 1U;
++}
++
++inline static uint64_t max_u64(uint64_t a, uint64_t b)
++{
++	return a > b ? a : b;
++}
++
++inline static uint64_t min_u64(uint64_t a, uint64_t b)
++{
++	return a < b ? a : b;
++}
++
++inline static void m_copy(void *dst, const void *src, size_t total)
++{
++	(void)__builtin_memcpy(dst, src, total);
++}
++
++inline static void m_set(void *dst, uint8_t value, size_t total)
++{
++	(void)__builtin_memset(dst, value, total);
++}
++
++inline static uint64_t round_up_to_log2(uint64_t u, uint8_t log2)
++{
++	const uint64_t round_mask = (1ULL << log2) - 1;
++
++	return (u + round_mask) & ~round_mask;
++}
++
++inline static uint32_t read4_at(const void *p)
++{
++	uint32_t result;
++	m_copy(&result, p, sizeof(result));
++	return result;
++}
++
++inline static uint64_t read8_at(const void *p)
++{
++	uint64_t result;
++	m_copy(&result, p, sizeof(result));
++	return result;
++}
++
++inline static bool equal4(const uint8_t *const q, const uint8_t *const r)
++{
++	return read4_at(q) == read4_at(r);
++}
++
++inline static bool equal4pv(const uint8_t *const q, const uint64_t rv)
++{
++	return read4_at(q) == (uint32_t)rv;
++}
++
++inline static uint_fast32_t hash32v(const uint64_t r, uint32_t shift)
++{
++	const uint32_t hash32_factor = 2654435761U;
++	return ((uint32_t)r * hash32_factor) >> (WORD_BITS - shift);
++}
++
++inline static uint_fast32_t hash64v_5b(const uint64_t r, uint32_t shift)
++{
++	const uint64_t m = 889523592379ULL;
++	const uint64_t up_shift = 24;
++	return (uint32_t)(((r << up_shift) * m) >> (DWORD_BITS - shift));
++}
++
++inline static uint_fast32_t hash64_5b(const uint8_t *r, uint32_t shift)
++{
++	return hash64v_5b(read8_at(r), shift);
++}
++
++inline static void while_lt_copy_x(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	for (; dst < dst_end; dst += copy_min, src += copy_min)
++		m_copy(dst, src, copy_min);
++}
++
++inline static void copy_x_while_lt(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	m_copy(dst, src, copy_min);
++	while (dst + copy_min < dst_end)
++		m_copy(dst += copy_min, src += copy_min, copy_min);
++}
++
++inline static void copy_x_while_total(
++	uint8_t *dst,
++	const uint8_t *src,
++	size_t total,
++	const size_t copy_min)
++{
++	m_copy(dst, src, copy_min);
++	for (; total > copy_min; total -= copy_min)
++		m_copy(dst += copy_min, src += copy_min, copy_min);
++}
++
++inline static void copy_2x(
++	uint8_t *dst,
++	const uint8_t *src,
++	const size_t copy_min)
++{
++	m_copy(dst, src, copy_min);
++	m_copy(dst + copy_min, src + copy_min, copy_min);
++}
++
++inline static void copy_2x_as_x2_while_lt(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	copy_2x(dst, src, copy_min);
++	while (dst + (copy_min << 1) < dst_end)
++		copy_2x(dst += (copy_min << 1), src += (copy_min << 1), copy_min);
++}
++
++inline static void while_lt_copy_2x_as_x2(
++	uint8_t *dst,
++	const uint8_t *src,
++	const uint8_t *dst_end,
++	const size_t copy_min)
++{
++	for (; dst < dst_end; dst += (copy_min << 1), src += (copy_min << 1))
++		copy_2x(dst, src, copy_min);
++}
++
++#endif /* _LZ4KD_PRIVATE_H */
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/zcomp.c b/drivers/crystalfrostwork/crystal_hybridswap/zcomp.c
+index 74fe2542c8f5..040d715e9fa9 100644
+--- a/drivers/crystalfrostwork/crystal_hybridswap/zcomp.c
++++ b/drivers/crystalfrostwork/crystal_hybridswap/zcomp.c
+@@ -14,6 +14,9 @@
+ #include <linux/vmalloc.h>
+ 
+ #include "zcomp.h"
++#if IS_ENABLED(CONFIG_CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD)
++#include "sddc/crystal_sddc_codec.h"
++#endif
+ 
+ static const char * const backends[] = {
+ #if IS_ENABLED(CONFIG_CRYPTO_LZO)
+@@ -29,7 +32,8 @@ static const char * const backends[] = {
+ #if IS_ENABLED(CONFIG_CRYPTO_LZ4K)
+ 	"lz4k",
+ #endif
+-#if IS_ENABLED(CONFIG_CRYPTO_LZ4KD)
++#if IS_ENABLED(CONFIG_CRYPTO_LZ4KD) || \
++	IS_ENABLED(CONFIG_CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD)
+ 	"lz4kd",
+ #endif
+ #if IS_ENABLED(CONFIG_CRYPTO_DEFLATE)
+@@ -43,13 +47,137 @@ static const char * const backends[] = {
+ #endif
+ };
+ 
+-static void zcomp_strm_free(struct zcomp_strm *zstrm)
++static int crypto_backend_create(struct zcomp_strm *zstrm, const char *name)
++{
++	zstrm->tfm = crypto_alloc_comp(name, 0, 0);
++	if (IS_ERR_OR_NULL(zstrm->tfm)) {
++		zstrm->tfm = NULL;
++		return -ENOMEM;
++	}
++
++	return 0;
++}
++
++static void crypto_backend_destroy(struct zcomp_strm *zstrm)
+ {
+-	if (!IS_ERR_OR_NULL(zstrm->tfm))
++	if (zstrm->tfm)
+ 		crypto_free_comp(zstrm->tfm);
++	zstrm->tfm = NULL;
++}
++
++static int crypto_backend_compress(struct zcomp_strm *zstrm,
++		const void *src, unsigned int src_len, void *dst,
++		unsigned int *dst_len)
++{
++	return crypto_comp_compress(zstrm->tfm, src, src_len, dst, dst_len);
++}
++
++static int crypto_backend_decompress(struct zcomp_strm *zstrm,
++		const void *src, unsigned int src_len, void *dst,
++		unsigned int *dst_len)
++{
++	return crypto_comp_decompress(zstrm->tfm, src, src_len, dst, dst_len);
++}
++
++static const struct zcomp_backend_ops crypto_backend_ops = {
++	.create = crypto_backend_create,
++	.destroy = crypto_backend_destroy,
++	.compress = crypto_backend_compress,
++	.decompress = crypto_backend_decompress,
++};
++
++#if IS_ENABLED(CONFIG_CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD)
++static int lz4kd_backend_create(struct zcomp_strm *zstrm, const char *name)
++{
++	struct crystal_sddc_codec *codec;
++
++	(void)name;
++	codec = crystal_sddc_codec_create();
++	if (IS_ERR(codec))
++		return PTR_ERR(codec);
++	zstrm->backend_data = codec;
++	return 0;
++}
++
++static void lz4kd_backend_destroy(struct zcomp_strm *zstrm)
++{
++	crystal_sddc_codec_destroy(zstrm->backend_data);
++	zstrm->backend_data = NULL;
++}
++
++static int lz4kd_backend_compress(struct zcomp_strm *zstrm,
++		const void *src, unsigned int src_len, void *dst,
++		unsigned int *dst_len)
++{
++	return crystal_sddc_codec_compress(zstrm->backend_data, src, src_len,
++					   dst, dst_len);
++}
++
++static int lz4kd_backend_decompress(struct zcomp_strm *zstrm,
++		const void *src, unsigned int src_len, void *dst,
++		unsigned int *dst_len)
++{
++	return crystal_sddc_codec_decompress(zstrm->backend_data, src, src_len,
++					     dst, dst_len);
++}
++
++static int lz4kd_backend_compress_delta(struct zcomp_strm *zstrm,
++		const void *ref, unsigned int ref_len, const void *src,
++		unsigned int src_len, void *dst, unsigned int *dst_len,
++		unsigned int out_limit)
++{
++	return crystal_sddc_codec_compress_delta(zstrm->backend_data, ref,
++			ref_len, src, src_len, dst, dst_len, out_limit);
++}
++
++static int lz4kd_backend_decompress_delta(struct zcomp_strm *zstrm,
++		const void *src, unsigned int src_len, const void *ref,
++		unsigned int ref_len, void *dst, unsigned int *dst_len)
++{
++	return crystal_sddc_codec_decompress_delta(zstrm->backend_data, src,
++			src_len, ref, ref_len, dst, dst_len);
++}
++
++static int
++lz4kd_backend_decompress_delta_borrowed(struct zcomp_strm *zstrm,
++		const void *src, unsigned int src_len, const void *ref,
++		unsigned int ref_len, const void **restored,
++		unsigned int *restored_len)
++{
++	return crystal_sddc_codec_decompress_delta_borrowed(zstrm->backend_data,
++			src, src_len, ref, ref_len, restored, restored_len);
++}
++
++static const struct zcomp_backend_ops lz4kd_backend_ops = {
++	.create = lz4kd_backend_create,
++	.destroy = lz4kd_backend_destroy,
++	.compress = lz4kd_backend_compress,
++	.decompress = lz4kd_backend_decompress,
++	.compress_delta = lz4kd_backend_compress_delta,
++	.decompress_delta = lz4kd_backend_decompress_delta,
++	.decompress_delta_borrowed =
++		lz4kd_backend_decompress_delta_borrowed,
++};
++#endif
++
++static const struct zcomp_backend_ops *zcomp_backend(const char *name)
++{
++#if IS_ENABLED(CONFIG_CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD)
++	if (!strcmp(name, "lz4kd"))
++		return &lz4kd_backend_ops;
++#endif
++	return &crypto_backend_ops;
++}
++
++static void zcomp_strm_free(struct zcomp_strm *zstrm)
++{
++	if (zstrm->ops && zstrm->ops->destroy)
++		zstrm->ops->destroy(zstrm);
+ 	vfree(zstrm->buffer);
+ 	zstrm->tfm = NULL;
++	zstrm->backend_data = NULL;
+ 	zstrm->buffer = NULL;
++	zstrm->ops = NULL;
+ }
+ 
+ /*
+@@ -59,21 +187,35 @@ static void zcomp_strm_free(struct zcomp_strm *zstrm)
+ static int zcomp_strm_init(struct zcomp_strm *zstrm,
+ 				       struct zcomp *comp)
+ {
+-	zstrm->tfm = crypto_alloc_comp(comp->name, 0, 0);
++	int ret;
++
++	zstrm->ops = comp->ops;
++	zstrm->tfm = NULL;
++	zstrm->backend_data = NULL;
+ 	/*
+ 	 * allocate 2 pages. 1 for compressed data, plus 1 extra for the
+ 	 * case when compressed size is larger than the original one
+ 	 */
+ 	zstrm->buffer = vzalloc(2 * PAGE_SIZE);
+-	if (IS_ERR_OR_NULL(zstrm->tfm) || !zstrm->buffer) {
++	if (!zstrm->buffer) {
+ 		zcomp_strm_free(zstrm);
+ 		return -ENOMEM;
+ 	}
++
++	ret = zstrm->ops->create(zstrm, comp->name);
++	if (ret) {
++		zcomp_strm_free(zstrm);
++		return ret;
++	}
+ 	return 0;
+ }
+ 
+ bool zcomp_available_algorithm(const char *comp)
+ {
++#if IS_ENABLED(CONFIG_CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD)
++	if (!strcmp(comp, "lz4kd"))
++		return crystal_sddc_codec_available();
++#endif
+ 	/*
+ 	 * Crypto does not ignore a trailing new line symbol,
+ 	 * so make sure you don't supply a string containing
+@@ -144,9 +286,8 @@ int zcomp_compress(struct zcomp_strm *zstrm,
+ 	 */
+ 	*dst_len = PAGE_SIZE * 2;
+ 
+-	return crypto_comp_compress(zstrm->tfm,
+-			src, PAGE_SIZE,
+-			zstrm->buffer, dst_len);
++	return zstrm->ops->compress(zstrm, src, PAGE_SIZE, zstrm->buffer,
++				    dst_len);
+ }
+ 
+ int zcomp_decompress(struct zcomp_strm *zstrm,
+@@ -154,9 +295,58 @@ int zcomp_decompress(struct zcomp_strm *zstrm,
+ {
+ 	unsigned int dst_len = PAGE_SIZE;
+ 
+-	return crypto_comp_decompress(zstrm->tfm,
+-			src, src_len,
+-			dst, &dst_len);
++	return zstrm->ops->decompress(zstrm, src, src_len, dst, &dst_len);
++}
++
++bool zcomp_supports_delta(const struct zcomp *comp)
++{
++	return comp && comp->ops && comp->ops->compress_delta &&
++		comp->ops->decompress_delta;
++}
++
++int zcomp_compress_delta(struct zcomp_strm *zstrm, const void *ref,
++		unsigned int ref_len, const void *src, unsigned int src_len,
++		unsigned int *dst_len, unsigned int out_limit)
++{
++	if (!zstrm->ops->compress_delta)
++		return -EOPNOTSUPP;
++
++	*dst_len = 2 * PAGE_SIZE;
++	return zstrm->ops->compress_delta(zstrm, ref, ref_len, src, src_len,
++			zstrm->buffer, dst_len, out_limit);
++}
++
++int zcomp_decompress_delta(struct zcomp_strm *zstrm, const void *src,
++		unsigned int src_len, const void *ref, unsigned int ref_len,
++		void *dst, unsigned int *dst_len)
++{
++	if (!zstrm->ops->decompress_delta)
++		return -EOPNOTSUPP;
++
++	*dst_len = PAGE_SIZE;
++	return zstrm->ops->decompress_delta(zstrm, src, src_len, ref,
++			ref_len, dst, dst_len);
++}
++
++int zcomp_decompress_delta_borrowed(struct zcomp_strm *zstrm, const void *src,
++		unsigned int src_len, const void *ref, unsigned int ref_len,
++		const void **restored, unsigned int *restored_len)
++{
++	int ret;
++
++	if (!restored || !restored_len)
++		return -EINVAL;
++	*restored = NULL;
++	*restored_len = PAGE_SIZE;
++	if (zstrm->ops->decompress_delta_borrowed)
++		return zstrm->ops->decompress_delta_borrowed(zstrm, src,
++				src_len, ref, ref_len, restored, restored_len);
++
++	ret = zcomp_decompress_delta(zstrm, src, src_len, ref, ref_len,
++			zstrm->buffer, restored_len);
++	if (!ret)
++		*restored = zstrm->buffer;
++	return ret;
+ }
+ 
+ int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)
+@@ -237,6 +427,7 @@ struct zcomp *zcomp_create(const char *alg)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	comp->name = alg;
++	comp->ops = zcomp_backend(alg);
+ 	error = zcomp_init(comp);
+ 	if (error) {
+ 		kfree(comp);
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/zcomp.h b/drivers/crystalfrostwork/crystal_hybridswap/zcomp.h
+index 78fcd5a7c5b9..945f1bd35baa 100644
+--- a/drivers/crystalfrostwork/crystal_hybridswap/zcomp.h
++++ b/drivers/crystalfrostwork/crystal_hybridswap/zcomp.h
+@@ -10,18 +10,51 @@
+ 
+ extern enum cpuhp_state zcomp_cpuhp_state;
+ 
++struct zcomp_strm;
++
++struct zcomp_backend_ops {
++	int (*create)(struct zcomp_strm *zstrm, const char *name);
++	void (*destroy)(struct zcomp_strm *zstrm);
++	int (*compress)(struct zcomp_strm *zstrm, const void *src,
++			unsigned int src_len, void *dst, unsigned int *dst_len);
++	int (*decompress)(struct zcomp_strm *zstrm, const void *src,
++			  unsigned int src_len, void *dst,
++			  unsigned int *dst_len);
++	int (*compress_delta)(struct zcomp_strm *zstrm, const void *ref,
++			      unsigned int ref_len, const void *src,
++			      unsigned int src_len, void *dst,
++			      unsigned int *dst_len,
++			      unsigned int out_limit);
++	int (*decompress_delta)(struct zcomp_strm *zstrm, const void *src,
++				unsigned int src_len, const void *ref,
++				unsigned int ref_len, void *dst,
++				unsigned int *dst_len);
++	/*
++	 * @restored borrows backend storage until this stream is unlocked or
++	 * another delta operation is issued on it.
++	 */
++	int (*decompress_delta_borrowed)(struct zcomp_strm *zstrm,
++				const void *src, unsigned int src_len,
++				const void *ref, unsigned int ref_len,
++				const void **restored,
++				unsigned int *restored_len);
++};
++
+ struct zcomp_strm {
+-	/* The members ->buffer and ->tfm are protected by ->lock. */
++	/* Stream members are protected by ->lock. */
+ 	local_lock_t lock;
+ 	/* compression/decompression buffer */
+ 	void *buffer;
+ 	struct crypto_comp *tfm;
++	void *backend_data;
++	const struct zcomp_backend_ops *ops;
+ };
+ 
+ /* dynamic per-device compression frontend */
+ struct zcomp {
+ 	struct zcomp_strm __percpu *stream;
+ 	const char *name;
++	const struct zcomp_backend_ops *ops;
+ 	struct hlist_node node;
+ };
+ 
+@@ -42,5 +75,16 @@ int zcomp_compress(struct zcomp_strm *zstrm,
+ int zcomp_decompress(struct zcomp_strm *zstrm,
+ 		const void *src, unsigned int src_len, void *dst);
+ 
++bool zcomp_supports_delta(const struct zcomp *comp);
++int zcomp_compress_delta(struct zcomp_strm *zstrm, const void *ref,
++		unsigned int ref_len, const void *src, unsigned int src_len,
++		unsigned int *dst_len, unsigned int out_limit);
++int zcomp_decompress_delta(struct zcomp_strm *zstrm, const void *src,
++		unsigned int src_len, const void *ref, unsigned int ref_len,
++		void *dst, unsigned int *dst_len);
++int zcomp_decompress_delta_borrowed(struct zcomp_strm *zstrm, const void *src,
++		unsigned int src_len, const void *ref, unsigned int ref_len,
++		const void **restored, unsigned int *restored_len);
++
+ bool zcomp_set_max_streams(struct zcomp *comp, int num_strm);
+ #endif /* _ZCOMP_H_ */
+diff --git a/fs/erofs/decompressor.c b/fs/erofs/decompressor.c
+index 189862e2f35f..c6fa905494c8 100644
+--- a/fs/erofs/decompressor.c
++++ b/fs/erofs/decompressor.c
+@@ -248,23 +248,13 @@ static int z_erofs_lz4_decompress_mem(struct z_erofs_lz4_decompress_ctx *ctx,
+ 		goto bypass_decompression;
+ 
+ 	/* legacy format could compress extra data in a pcluster. */
+-	if (rq->partial_decoding || !support_0padding) {
+-#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+-		ret = LZ4_arm64_decompress_safe_partial(src + inputmargin, out,
+-					  rq->inputsize, rq->outputsize, false);
+-#else
++	if (rq->partial_decoding || !support_0padding)
+ 		ret = LZ4_decompress_safe_partial(src + inputmargin, out,
+ 				rq->inputsize, rq->outputsize, rq->outputsize);
+-#endif
+-	} else {
+-#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+-		ret = LZ4_arm64_decompress_safe(src + inputmargin, out,
+-					  rq->inputsize, rq->outputsize, false);
+-#else
++	else
+ 		ret = LZ4_decompress_safe(src + inputmargin, out,
+ 					  rq->inputsize, rq->outputsize);
+-#endif
+-	}
++
+ bypass_decompression:
+ 	if (ret != rq->outputsize) {
+ 		erofs_err(rq->sb, "failed to decompress %d in[%u, %u] out[%u]",

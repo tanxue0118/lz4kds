@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec /d/dsh-portable-full.tar.gz/dsh-portable-full/data/dsh-runtimes/dsh-next-primary-runtime/dependencies/python/python.exe "$@"

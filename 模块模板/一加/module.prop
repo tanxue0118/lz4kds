@@ -1,0 +1,6 @@
+id=lz4kds_sidecar
+name=LZ4KDS侧载
+version=1.0
+versionCode=1
+author=一只做梦的猫
+description=LZ4KD+SDDC 侧载｜相同页共享、相似页只存差异｜preinit 抢载，算法在 init.rc 解析前钉住｜失败自动回退原厂
